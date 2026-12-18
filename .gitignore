@@ -13,12 +13,10 @@ venv/
 .pytest_cache/
 .mypy_cache/
 
-# Build artifacts - NEVER commit these
-native/embedded_certs.h
+# Key and certificate material - never commit these
 certs/
 *.pem
 *.key
 *.crt
 *.der
 libe2ee_proxy*.so
-xvmp/
