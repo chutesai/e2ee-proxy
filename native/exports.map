@@ -1,10 +1,6 @@
 {
   global:
     e2ee_init;
-    e2ee_get_cert_der;
-    e2ee_get_intermediate_der;
-    e2ee_get_root_der;
-    e2ee_get_privkey_der;
     e2ee_mlkem_keygen;
     e2ee_mlkem_encapsulate;
     e2ee_mlkem_decapsulate;

@@ -164,10 +164,6 @@ local function fetch_instances(chute_id, api_key)
     for _, inst in ipairs(data.instances) do
         if inst.nonces then
             total_nonces = total_nonces + #inst.nonces
-            ngx.log(ngx.INFO, "  instance=", inst.instance_id,
-                    " nonces=", #inst.nonces,
-                    " first_nonce_prefix=", inst.nonces[1] and inst.nonces[1]:sub(1, 8) or "nil",
-                    " pubkey_len=", inst.e2e_pubkey and #inst.e2e_pubkey or 0)
         end
     end
     ngx.log(ngx.INFO, "fetched ", #data.instances, " instances with ",
@@ -192,7 +188,6 @@ local function take_nonce(chute_id)
         if inst.nonces and #inst.nonces > 0 then
             local nonce = table.remove(inst.nonces, 1)
             ngx.log(ngx.INFO, "take_nonce: instance=", inst.instance_id,
-                    " nonce_prefix=", nonce:sub(1, 12),
                     " remaining=", #inst.nonces)
             return {
                 instance_id = inst.instance_id,

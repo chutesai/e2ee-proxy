@@ -15,12 +15,6 @@ extern "C" {
 /* Initialization */
 int e2ee_init(void);
 
-/* TLS Certificate & Key Retrieval (DER format) */
-int e2ee_get_cert_der(uint8_t *out, size_t *len);
-int e2ee_get_intermediate_der(uint8_t *out, size_t *len);
-int e2ee_get_root_der(uint8_t *out, size_t *len);
-int e2ee_get_privkey_der(uint8_t *out, size_t *len);
-
 /* ML-KEM-768 Post-Quantum Key Encapsulation */
 
 #define E2EE_MLKEM_PK_SIZE   1184

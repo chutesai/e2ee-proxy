@@ -131,8 +131,7 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, o
         end
 
         ngx.log(ngx.INFO, "attempt ", attempt, ": instance=", instance.instance_id,
-                " nonce=", nonce, " chute=", chute_id,
-                " auth_len=", #api_key, " auth_prefix=", api_key:sub(1, 8))
+                " chute=", chute_id)
 
         -- Build encrypted request
         local blob
@@ -187,10 +186,7 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, o
         if res.status == 403 and attempt < 2 then
             local err_body = res:read_body()
             ngx.log(ngx.WARN, "403 on attempt ", attempt,
-                    ": body=", err_body or "(nil)",
-                    " instance=", instance.instance_id,
-                    " nonce_prefix=", nonce:sub(1, 12),
-                    " nonce_len=", #nonce,
+                    ": instance=", instance.instance_id,
                     " chute=", chute_id)
             if err_body and err_body:find("nonce") then
                 ngx.log(ngx.WARN, "nonce rejected, retrying with fresh nonce")

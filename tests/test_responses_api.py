@@ -2,7 +2,7 @@
 Test the OpenAI Responses API endpoint (/v1/responses) on the E2EE proxy.
 
 Usage:
-    CHUTES_API_KEY=cpk_... python tests/test_responses_api.py
+    CHUTES_API_KEY=cpk_... [E2EE_PROXY_URL=http://127.0.0.1:8000] python tests/test_responses_api.py
 """
 
 import os
@@ -10,7 +10,7 @@ from openai import OpenAI
 
 API_KEY = os.environ["CHUTES_API_KEY"]
 MODEL = "deepseek-ai/DeepSeek-V3.1-TEE"
-BASE_URL = "https://e2ee-local-proxy.chutes.dev:8443/v1"
+BASE_URL = os.environ.get("E2EE_PROXY_URL", "http://127.0.0.1:8000").rstrip("/") + "/v1"
 
 client = OpenAI(
     api_key=API_KEY,
