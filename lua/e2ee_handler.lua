@@ -411,8 +411,9 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, s
                     "events, from instance ", instance.instance_id)
         end
         if reader.aborted then
-            ngx.log(ngx.INFO, "the client went away; the stream from instance ",
-                    instance.instance_id, " was closed")
+            ngx.log(ngx.INFO, "the stream from instance ", instance.instance_id,
+                    " was closed early (the client went away, or the answer could not be ",
+                    "translated)")
         end
         if failed and reader.failed == "e2e_stream_error" then
             discovery.release_instance(chute_id, instance.instance_id)
