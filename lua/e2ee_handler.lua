@@ -11,6 +11,7 @@
 local crypto = require("e2ee_crypto")
 local discovery = require("e2ee_discovery")
 local config = require("e2ee_config")
+local verifier = require("e2ee_verifier")
 local cjson = require("cjson.safe")
 local http = require("resty.http")
 
@@ -45,14 +46,14 @@ function _M.get_api_key()
     return key
 end
 
---- Send error response
-function _M.send_error(status, message)
+--- Send error response (OpenAI shape)
+function _M.send_error(status, message, error_type)
     ngx.status = status
     ngx.header.content_type = "application/json"
     ngx.say(cjson.encode({
         error = {
             message = message,
-            type = "proxy_error",
+            type = error_type or "proxy_error",
         }
     }))
     return ngx.exit(status)
@@ -115,11 +116,24 @@ end
 function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, on_chunk)
     local err
 
+    if verifier.refuses_everything() then
+        -- Nothing could be verified: refuse before any API call.
+        return nil, {status = 503, type = "model_attestation_unavailable",
+                     message = "no attestation verifier is configured (E2EE_VERIFIER_SOCKET)"}
+    end
+
     -- Resolve model -> chute_id
-    local chute_id, status
-    chute_id, err, status = discovery.resolve_chute_id(model, api_key)
+    local chute_id, status, confidential
+    chute_id, err, status, confidential = discovery.resolve_chute_id(model, api_key)
     if not chute_id then
         return nil, {status = status or 404, message = err}
+    end
+
+    -- Only keys the attestation verifier vouches for are used, unless an escape is set.
+    local mode = verifier.mode(confidential)
+    if mode == "unverified" then
+        ngx.log(ngx.WARN, "encrypting to an UNVERIFIED E2E key for chute ", chute_id,
+                " (E2EE_ALLOW_UNVERIFIED_KEYS or ALLOW_NON_CONFIDENTIAL is set)")
     end
 
     -- Up to three attempts: a rejected nonce lists the chute again, and an
@@ -132,14 +146,27 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, o
             discovery.invalidate_nonces(chute_id, api_key)
             relist = false
         end
-        local nonce
-        instance, nonce, err = discovery.get_nonce(chute_id, api_key)
+        local nonce, err_type
+        instance, nonce, err, err_type = discovery.get_nonce(chute_id, api_key, mode)
         if not instance then
-            return nil, {status = 503, message = err}
+            return nil, {status = 503, message = err, type = err_type}
         end
 
         ngx.log(ngx.INFO, "attempt ", attempt, ": instance=", instance.instance_id,
                 " chute=", chute_id)
+
+        -- Re-check immediately before encrypting: the verdict is still a pass for
+        -- exactly this key (cache only, no I/O).
+        if mode == "verify" and not verifier.recheck(chute_id, instance) then
+            ngx.log(ngx.WARN, "instance ", instance.instance_id, " is no longer verified")
+            discovery.release_instance(chute_id, instance.instance_id)
+            if attempt == MAX_ATTEMPTS then
+                return nil, {status = 503, type = "model_attestation_failed",
+                             message = "no listed instance of chute " .. chute_id
+                                 .. " has an attested E2E key"}
+            end
+            goto continue
+        end
 
         -- Build encrypted request
         local blob, kind
@@ -416,7 +443,7 @@ function _M.handle()
                 ngx.print(round_err.message)
                 return
             end
-            return _M.send_error(round_err.status, round_err.message)
+            return _M.send_error(round_err.status, round_err.message, round_err.type)
         end
         ngx.header.content_type = "application/json"
         ngx.print(decrypted)
@@ -446,7 +473,7 @@ function _M.handle()
                 ngx.header.content_type = round_err.content_type or "application/json"
                 ngx.print(round_err.message)
             else
-                _M.send_error(round_err.status, round_err.message)
+                _M.send_error(round_err.status, round_err.message, round_err.type)
             end
         end
     end

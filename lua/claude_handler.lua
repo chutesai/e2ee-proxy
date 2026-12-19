@@ -12,6 +12,26 @@ local claude_fmt = require("claude_format")
 
 local _M = {}
 
+-- Errors in the Messages API's shape: {"type":"error","error":{"type":...,"message":...}}
+local ERROR_TYPES = {
+    [400] = "invalid_request_error", [401] = "authentication_error",
+    [403] = "permission_error", [404] = "not_found_error", [429] = "rate_limit_error",
+    [503] = "overloaded_error",
+}
+
+local function send_error(status, message, error_type)
+    ngx.status = status
+    ngx.header.content_type = "application/json"
+    ngx.say(cjson.encode({
+        type = "error",
+        error = {
+            type = error_type or ERROR_TYPES[status] or "api_error",
+            message = message,
+        },
+    }))
+    return ngx.exit(status)
+end
+
 function _M.handle()
     -- Read request body
     ngx.req.read_body()
@@ -28,22 +48,22 @@ function _M.handle()
     end
 
     if not body then
-        return e2ee.send_error(400, "missing request body")
+        return send_error(400, "missing request body")
     end
 
     local claude_body = cjson.decode(body)
     if not claude_body then
-        return e2ee.send_error(400, "invalid JSON body")
+        return send_error(400, "invalid JSON body")
     end
 
     local model = claude_body.model
     if not model then
-        return e2ee.send_error(400, "missing 'model' field")
+        return send_error(400, "missing 'model' field")
     end
 
     local api_key, err = e2ee.get_api_key()
     if not api_key then
-        return e2ee.send_error(401, err)
+        return send_error(401, err)
     end
 
     local is_streaming = (claude_body.stream == true)
@@ -65,13 +85,13 @@ function _M.handle()
                 ngx.print(round_err.message)
                 return
             end
-            return e2ee.send_error(round_err.status, round_err.message)
+            return send_error(round_err.status, round_err.message, round_err.type)
         end
 
         -- Translate response back to Claude format
         local claude_resp = claude_fmt.response_from_openai(decrypted, model)
         if not claude_resp then
-            return e2ee.send_error(502, "failed to translate response")
+            return send_error(502, "failed to translate response")
         end
 
         ngx.header.content_type = "application/json"
@@ -110,7 +130,7 @@ function _M.handle()
                 ngx.header.content_type = round_err.content_type or "application/json"
                 ngx.print(round_err.message)
             else
-                e2ee.send_error(round_err.status, round_err.message)
+                send_error(round_err.status, round_err.message, round_err.type)
             end
         end
     end
