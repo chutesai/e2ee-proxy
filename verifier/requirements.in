@@ -1,0 +1,6 @@
+# The attestation verifier bundled in the image: chutes-attest at a pinned commit.
+# Regenerate requirements.txt with:
+#   uv pip compile --universal --python-version 3.12 --generate-hashes \
+#       verifier/requirements.in -o verifier/requirements.txt
+# The source archive is built with the backend pinned in build-constraints.txt.
+chutes-attest @ https://github.com/chutesai/chutes-attest/archive/003d682e92cd35524a5470ae00a8ea1e28ae8f1f.tar.gz

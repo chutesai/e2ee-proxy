@@ -1,6 +1,6 @@
 # E2EE Local Proxy
 
-An OpenResty-based reverse proxy that provides **end-to-end encryption** for the Chutes AI API. It transparently intercepts OpenAI-compatible requests, encrypts them with post-quantum cryptography (ML-KEM-768 + ChaCha20-Poly1305), and forwards them to GPU instances — only the model instance can decrypt the payload.
+An OpenResty-based reverse proxy that provides **end-to-end encryption** for the Chutes AI API. It transparently intercepts OpenAI-compatible requests, encrypts them with post-quantum cryptography (ML-KEM-768 + ChaCha20-Poly1305), and forwards them to GPU instances. Before it encrypts, it checks the instance's hardware attestation: a request is encrypted only to an E2E key that a TDX quote binds and that the bundled verifier (`chutes-attest`) checked (see [Verified E2E keys](#verified-e2e-keys)).
 
 ## Architecture
 
@@ -160,7 +160,13 @@ docker cp <container>:/data/tls/ca.pem ./e2ee-proxy-ca.pem
 | `TLS_CA` | Intermediate certificates appended to `TLS_CERT` | *(none)* |
 | `TLS_LOCAL_CA` | `true`: HTTPS with a per-install local CA in `$E2EE_DATA_DIR/tls` | `false` |
 | `E2EE_DATA_DIR` | Directory for the local CA | `/data` |
-| `ALLOW_NON_CONFIDENTIAL` | Set to `true` to allow non-TEE models | `false` |
+| `ALLOW_NON_CONFIDENTIAL` | Deprecated: `true` allows models that are not listed as confidential, with unverified keys | `false` |
+| `E2EE_ALLOW_UNVERIFIED_KEYS` | `true` encrypts to E2E keys **without** attestation (not recommended) | `false` |
+| `E2EE_VERIFIER_SOCKET` | Use another verifier's socket instead of the bundled one | *(bundled)* |
+| `CHUTES_EVIDENCE_BASE` | Where the verifier fetches attestation evidence (`https://` only) | `CHUTES_API_BASE` |
+| `E2EE_MEASUREMENTS` | The verifier's measurement source: `live` (the API's published list) or a file | `live` |
+| `E2EE_GPU_ATTESTATION` | GPU attestation by NVIDIA's service: `nras`, or `off` | `nras` |
+| `E2EE_REQUIRE_WORKLOAD_BINDING` | `true` refuses instances whose quote does not bind the chute and image | `false` |
 | `CHUTES_API_BASE` | Instance listing and `/e2e/invoke` | `https://api.chutes.ai` |
 | `CHUTES_MODELS_BASE` | The model list (`/v1/models`) | `https://llm.chutes.ai` |
 
@@ -172,10 +178,11 @@ docker cp <container>:/data/tls/ca.pem ./e2ee-proxy-ca.pem
 docker build -t e2ee-proxy .
 ```
 
-The image is built from this repository alone, on the official OpenResty image (pinned by digest, with OpenSSL 3.5):
+The image is built from this repository and pinned downloads, on the official OpenResty image (pinned by digest, with OpenSSL 3.5):
 
 - `native/libe2ee.c` is the cryptographic core: ML-KEM-768 from the vendored [mlkem-native](https://github.com/pq-code-package/mlkem-native) (`native/third_party/mlkem-native`, see `VENDORED` there), and HKDF-SHA256, ChaCha20-Poly1305 and SHA-256 from OpenSSL. Its known-answer tests run during the build.
-- [lua-resty-http](https://github.com/ledgetech/lua-resty-http) is downloaded at a fixed version and checked against its SHA-256.
+- [lua-resty-http](https://github.com/ledgetech/lua-resty-http) is vendored in `third_party/`.
+- The attestation verifier, chutes-attest, is installed with its own Python (uv, pinned by digest) from `verifier/requirements.txt`, where every package, chutes-attest's source archive included, is pinned by hash.
 
 The image carries no certificate or key. Without Docker: `make -C native` builds `native/libe2ee.so`; point the proxy at it with `E2EE_NATIVE_LIB`.
 
@@ -185,30 +192,42 @@ The image carries no certificate or key. Without Docker: `make -C native` builds
 make -C native test                    # C known-answer tests (make -C native asan: the same under ASan/UBSan)
 pip install -r tests/requirements.txt
 python -m pytest tests/crypto          # libe2ee and lua/e2ee_crypto.lua against pqcrypto and pyca/cryptography
-OPENRESTY_BIN=/usr/local/openresty/bin/openresty python3.13 -m pytest tests/listener tests/proxy
+OPENRESTY_BIN=/usr/local/openresty/bin/openresty SIDECAR_PYTHON=/path/to/python-with-chutes-attest \
+    python3.13 -m pytest tests/listener tests/proxy tests/verify
 ```
 
 - **Crypto.** The C tests check ML-KEM-768 against derandomized known answers from an independent FIPS 203 implementation, ChaCha20-Poly1305 and HKDF against the RFC 8439 and RFC 5869 vectors, and the failure paths (changed tag or additional data, key checks, gzip bounds). The Python tests run ML-KEM and the AEAD both ways against `pqcrypto` and `cryptography`, and the v1 envelope both ways between the Lua module and a reference of the instance side. `tests/crypto/make_vectors.py` regenerates the fixed vectors.
 - **Listener.** The listener tests start `entrypoint.sh` with a local OpenResty and check the listener modes, the Host allowlist, CORS, that the TLS key is read only at start, and that the local CA's certificate passes Python 3.13's strict verification.
+- **Verified keys.** `tests/verify` runs the proxy against the chutes-attest verifier's socket server with scripted verdicts (`tests/sidecar/scripted_sidecar.py`; `SIDECAR_PYTHON` names a Python with chutes-attest installed, for example from `verifier/requirements.txt`), and `tests/verify/verifier_runtime.lua` checks the verifier client, its caches and the instance choice under `resty`.
 - **Proxy.** `tests/proxy` runs the proxy against `tests/stub/stub_chutes.py`, a local stand-in for the Chutes API and its E2E v1 instances: requests and streams end to end, the model list passthrough, model and chute-UUID resolution, instance affinity, and logs.
 
-## Confidential Compute Requirement
+## Verified E2E keys
 
-By default, the proxy **rejects requests to models not running in a Trusted Execution Environment (TEE)**. E2EE only guarantees privacy when the GPU instance runs inside confidential compute — otherwise an operator could theoretically dump memory and read decrypted payloads.
+The instance listing (`/e2e/instances`) and the `confidential_compute` flag come from the API; neither is a hardware attestation. So the proxy encrypts only to an E2E key that the attestation verifier vouches for. The image bundles it: `chutes-attest e2e-verifier` (from [chutes-attest](https://github.com/chutesai/chutes-attest), license PolyForm Shield 1.0.0) runs beside OpenResty as the workers' unprivileged user and answers over a Unix socket.
 
-Models with `confidential_compute: true` in `/v1/models` (typically suffixed with `-TEE`) are allowed. A chute UUID given as the model is looked up in the same list by its `chute_id` and checked the same way; an unknown UUID is refused. If the model list cannot be fetched and no copy from the last hour is cached, the request fails with `502` and the fetch error. Non-confidential models return an error:
+For each listed instance the proxy is about to use, the verifier checks the evidence the API serves for it (`/chutes/{id}/evidence`, or `/instances/{id}/evidence` with your API key):
 
-```
-model 'Qwen/Qwen3-32B' is not running in confidential compute (TEE).
-E2EE requires confidential compute to guarantee privacy.
-Set ALLOW_NON_CONFIDENTIAL=true to override.
-```
+- an Intel TDX quote, verified against Intel's root with current collateral, not in debug mode;
+- that the quote binds this E2E key (and a fresh nonce), and that the evidence is signed with the certificate the quote binds;
+- that the measurements equal a row of the measurement list (`E2EE_MEASUREMENTS`: the API's published list by default, or your own file);
+- that NVIDIA's attestation service vouches for the GPUs (`E2EE_GPU_ATTESTATION=nras`);
+- for VM images from 1.6.0, that the quote also binds the chute, its launch configuration and image (`E2EE_REQUIRE_WORKLOAD_BINDING=true` refuses older images).
 
-To bypass this check (e.g. for testing):
+It does not prove which code the chute's image runs, and with `E2EE_MEASUREMENTS=live` the measurement list itself comes from the API.
 
-```bash
-docker run --rm -p 127.0.0.1:8000:8000 -e ALLOW_NON_CONFIDENTIAL=true e2ee-proxy
-```
+How the proxy uses the answers:
+
+- Only TDX instances are verified; others are refused.
+- A pass holds until its `valid_until`, which the proxy caps at 15 minutes, and only for the same key, chute, launch configuration and version; the proxy re-checks it immediately before it encrypts. A refusal is asked again after 5 seconds (the bundled verifier keeps it for a minute).
+- Requests go only to verified instances, with [instance affinity](#instance-affinity). The verifier is asked about the instances a request could use, in order, and the first that passes is used; an instance that is not verified is never encrypted to. After a verifier timeout the request asks about no further instances.
+- When no listed instance is verified the request is answered `503` with type `model_attestation_failed`, or `model_attestation_unavailable` when the verifier could not decide (evidence, collateral or NVIDIA's answer missing, or a timeout). The message never carries the verifier's reasons; the proxy's log names the code. A listing shorter than the API's sample of five is answered from until its nonces expire; a full sample is listed again at most every 5 seconds.
+- Without a verifier (the bundled one missing and `E2EE_VERIFIER_SOCKET` unset), every E2EE request is refused before any API call (with `ALLOW_NON_CONFIDENTIAL=true` the model list is fetched first).
+
+The bundled verifier needs outbound HTTPS to the evidence origin (`CHUTES_EVIDENCE_BASE`, which receives your API key for per-instance evidence), Intel's PCS (`api.trustedservices.intel.com`, `certificates.trustedservices.intel.com`) and NVIDIA's attestation service (`nras.attestation.nvidia.com`). `CHUTES_EVIDENCE_BASE`, `E2EE_MEASUREMENTS`, `E2EE_GPU_ATTESTATION` and `E2EE_REQUIRE_WORKLOAD_BINDING` configure the bundled verifier and are ignored when `E2EE_VERIFIER_SOCKET` names another one. A measurements file must be readable by the `nobody` user.
+
+**Unverified keys.** `E2EE_ALLOW_UNVERIFIED_KEYS=true` turns verification off: the API's listing alone decides which key a request is encrypted to, as before this check existed. The proxy warns at start and on every request.
+
+**Models that are not confidential.** Only models with `confidential_compute: true` in `/v1/models` (typically suffixed with `-TEE`) are served. A chute UUID given as the model is looked up in the same list by its `chute_id` and checked the same way; an unknown UUID is refused. If the model list cannot be fetched and no copy from the last hour is cached, the request fails with `502` and the fetch error. `ALLOW_NON_CONFIDENTIAL=true` still lets models through that are not listed as confidential; such an instance cannot be attested, so this now means unverified keys for those models only (with a warning per request). The API's model list then decides which models get unverified keys: a model it does not mark confidential, or a chute UUID it does not list, is sent without verification. It is deprecated and will be removed.
 
 ## Instance affinity
 

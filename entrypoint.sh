@@ -275,6 +275,72 @@ esac
 } > "$GEN_DIR/hostnames"
 log "accepted Host names: $(tr '\n' ' ' < "$GEN_DIR/hostnames")"
 
+# --- Attestation verifier (chutes-attest e2e-verifier) ------------------------------
+#
+# The proxy encrypts only to E2E keys the verifier vouches for. The image bundles
+# it; E2EE_VERIFIER_SOCKET points at another one instead, and
+# E2EE_ALLOW_UNVERIFIED_KEYS=true turns verification off (not recommended).
+
+VERIFIER_BIN=${E2EE_VERIFIER_BIN:-/opt/chutes-attest/bin/chutes-attest}
+VERIFIER_DIR=${E2EE_VERIFIER_DIR:-/run/e2ee-verifier}
+SIDECAR_PID=""
+
+for switch in E2EE_ALLOW_UNVERIFIED_KEYS E2EE_REQUIRE_WORKLOAD_BINDING ALLOW_NON_CONFIDENTIAL; do
+    case "${!switch:-false}" in
+        true|false) ;;
+        *) die "$switch must be true or false" ;;
+    esac
+done
+if [ "${ALLOW_NON_CONFIDENTIAL:-false}" = "true" ]; then
+    log "ALLOW_NON_CONFIDENTIAL is deprecated and will be removed: it now means unverified E2E keys for models that are not listed as confidential."
+fi
+
+if [ "${E2EE_ALLOW_UNVERIFIED_KEYS:-false}" = "true" ]; then
+    log "WARNING: E2EE_ALLOW_UNVERIFIED_KEYS=true: E2E keys are used WITHOUT attestation."
+elif [ -n "${E2EE_VERIFIER_SOCKET:-}" ]; then
+    log "attestation verifier: $E2EE_VERIFIER_SOCKET"
+elif [ -x "$VERIFIER_BIN" ]; then
+    verifier_args=(e2e-verifier --socket "$VERIFIER_DIR/verifier.sock"
+        --evidence-base "${CHUTES_EVIDENCE_BASE:-${CHUTES_API_BASE:-https://api.chutes.ai}}"
+        --measurements "${E2EE_MEASUREMENTS:-live}"
+        --gpu "${E2EE_GPU_ATTESTATION:-nras}")
+    if [ "${E2EE_REQUIRE_WORKLOAD_BINDING:-false}" = "true" ]; then
+        verifier_args+=(--require-workload-binding)
+    fi
+    if [ -d "$VERIFIER_DIR" ] && [ -n "$(ls -A "$VERIFIER_DIR" | grep -vx verifier.sock)" ]; then
+        die "$VERIFIER_DIR is not empty; it must hold only the verifier's socket"
+    fi
+    mkdir -p "$VERIFIER_DIR"
+    # A socket left by an earlier run must not be taken for the new one.
+    rm -f "$VERIFIER_DIR/verifier.sock"
+    if [ "$(id -u)" = 0 ]; then
+        # The verifier runs as the OpenResty workers' user; its socket is shared
+        # with them only (0750 directory, 0660 socket).
+        chown nobody:nogroup "$VERIFIER_DIR"
+        chmod 0750 "$VERIFIER_DIR"
+        env HOME=/tmp setpriv --reuid=nobody --regid=nogroup --clear-groups -- \
+            "$VERIFIER_BIN" "${verifier_args[@]}" &
+    else
+        chmod 0750 "$VERIFIER_DIR"
+        env HOME=/tmp "$VERIFIER_BIN" "${verifier_args[@]}" &
+    fi
+    SIDECAR_PID=$!
+    trap 'kill -TERM "$SIDECAR_PID" 2>/dev/null; exit 143' TERM INT QUIT
+    for _ in $(seq 300); do
+        [ -S "$VERIFIER_DIR/verifier.sock" ] && break
+        kill -0 "$SIDECAR_PID" 2>/dev/null || die "the attestation verifier did not start"
+        sleep 0.1
+    done
+    if [ ! -S "$VERIFIER_DIR/verifier.sock" ]; then
+        kill -TERM "$SIDECAR_PID" 2>/dev/null || true
+        die "the attestation verifier did not open its socket"
+    fi
+    export E2EE_VERIFIER_SOCKET="$VERIFIER_DIR/verifier.sock"
+    log "attestation verifier started (pid $SIDECAR_PID)"
+else
+    log "WARNING: no attestation verifier: every E2EE request will be refused (set E2EE_VERIFIER_SOCKET, or E2EE_ALLOW_UNVERIFIED_KEYS=true)."
+fi
+
 # --- DNS resolvers for the Lua HTTP client --------------------------------------
 
 resolvers=""
@@ -290,4 +356,20 @@ done < /etc/resolv.conf
 [ -n "$resolvers" ] || resolvers="1.1.1.1 8.8.8.8"
 echo "resolver $resolvers valid=60s ipv6=off;" > "$GEN_DIR/resolver.conf"
 
-exec "$OPENRESTY_BIN" -p "$NGINX_PREFIX/" -c conf/nginx.conf -g "daemon off;"
+if [ -z "$SIDECAR_PID" ]; then
+    exec "$OPENRESTY_BIN" -p "$NGINX_PREFIX/" -c conf/nginx.conf -g "daemon off;"
+fi
+
+# Two processes: when either ends, stop the other and exit with its status.
+"$OPENRESTY_BIN" -p "$NGINX_PREFIX/" -c conf/nginx.conf -g "daemon off;" &
+NGINX_PID=$!
+stop_all() {
+    kill -QUIT "$NGINX_PID" 2>/dev/null || true
+    kill -TERM "$SIDECAR_PID" 2>/dev/null || true
+}
+trap stop_all QUIT TERM INT
+status=0
+wait -n "$NGINX_PID" "$SIDECAR_PID" || status=$?
+stop_all
+wait || true
+exit "$status"

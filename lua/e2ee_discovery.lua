@@ -23,6 +23,7 @@ local http = require("resty.http")
 local cjson = require("cjson.safe")
 local semaphore = require("ngx.semaphore")
 local config = require("e2ee_config")
+local verifier = require("e2ee_verifier")
 
 local _M = {}
 
@@ -47,6 +48,13 @@ local recent = {}
 local MAX_RECENT = 3
 
 local MLKEM_PK_BYTES = 1184
+
+-- The API lists a random sample of at most this many instances: a shorter
+-- listing is the chute's whole eligible set at that moment.
+local LISTING_SAMPLE_SIZE = 5
+-- A full sample none of whose instances verified may have missed one that
+-- would: it is listed again, at most once per this many seconds.
+local UNVERIFIED_RELIST_SECONDS = 5
 
 local allow_non_confidential = os.getenv("ALLOW_NON_CONFIDENTIAL") == "true"
 
@@ -132,17 +140,16 @@ end
 local function check_confidential(model, entry)
     if not entry.confidential and not allow_non_confidential then
         return nil, "model '" .. model .. "' is not running in confidential compute (TEE). "
-            .. "E2EE requires confidential compute to guarantee privacy. "
-            .. "Set ALLOW_NON_CONFIDENTIAL=true to override.", 404
+            .. "E2EE requires confidential compute to guarantee privacy.", 404
     end
-    return entry.chute_id
+    return entry.chute_id, nil, nil, entry.confidential
 end
 
 --- Resolve a model name, or a chute UUID, to a chute_id.
 -- A UUID goes through the same model list and confidential-compute check as a
 -- name (looked up by chute_id). A model missing from the cached list triggers
 -- one fresh fetch, at most every MISS_REFRESH_SECONDS.
--- @return chute_id, or nil, error message, HTTP status
+-- @return chute_id, nil, nil, confidential (boolean); or nil, error message, HTTP status
 local MISS_REFRESH_SECONDS = 10
 local last_miss_refresh = 0
 
@@ -170,11 +177,10 @@ function _M.resolve_chute_id(model, api_key)
     if not entry then
         if uuid then
             if allow_non_confidential then
-                return model:lower()
+                return model:lower(), nil, nil, false
             end
             return nil, "chute '" .. model .. "' is not a known confidential compute (TEE) model. "
-                .. "E2EE requires confidential compute to guarantee privacy. "
-                .. "Set ALLOW_NON_CONFIDENTIAL=true to override.", 404
+                .. "E2EE requires confidential compute to guarantee privacy.", 404
         end
         return nil, "model '" .. model .. "' not found", 404
     end
@@ -281,13 +287,16 @@ local function take_from(chute_id, inst)
     return {
         instance_id = inst.instance_id,
         e2e_pubkey = inst.e2e_pubkey,
+        config_id = inst.config_id,
+        version = inst.version,
     }, nonce
 end
 
---- Take one nonce from the cached listing.
+--- The listed instances to try, in order: the recent instances that are listed
+-- and have nonces left (most recent first), then the rest of the listing.
 -- @param fresh  the listing was just fetched: move rather than list again
--- @return instance_info, nonce; or nil when a fresh listing is needed
-local function take_nonce(key, chute_id, fresh)
+-- @return the candidates and the listing; or nil when a fresh listing is needed
+local function candidates(key, chute_id, fresh)
     local cached = nonce_cache[key]
     if not cached then return nil end
     if ngx.now() >= cached.expires_at then
@@ -299,29 +308,65 @@ local function take_nonce(key, chute_id, fresh)
     for _, inst in ipairs(cached.instances) do
         by_id[inst.instance_id] = inst
     end
+    local out, seen = {}, {}
     for rank, id in ipairs(recent[chute_id] or {}) do
         local inst = by_id[id]
         if inst then
             if #inst.nonces > 0 then
-                return take_from(chute_id, inst)
-            end
-            if rank == 1 and not fresh then
+                out[#out + 1] = inst
+                seen[id] = true
+            elseif rank == 1 and not fresh then
                 -- Stay on it: list again rather than move.
                 nonce_cache[key] = nil
                 return nil
             end
         end
     end
-
-    -- None of the recent instances is listed (or has nonces left).
     for _, inst in ipairs(cached.instances) do
-        if #inst.nonces > 0 then
-            return take_from(chute_id, inst)
+        if not seen[inst.instance_id] and #inst.nonces > 0 then
+            out[#out + 1] = inst
         end
     end
+    if #out == 0 then
+        nonce_cache[key] = nil
+        return nil
+    end
+    return out, cached
+end
 
-    nonce_cache[key] = nil
-    return nil
+--- Take a nonce of the first candidate whose key may be used (verified, unless
+-- the posture is "unverified").
+-- @return instance_info, nonce; or nil, "refresh"; or nil, "refused", any
+--         undecided verifier answer, the listing
+local function take_nonce(key, chute_id, api_key, mode, fresh)
+    local list, listing = candidates(key, chute_id, fresh)
+    if not list then
+        return nil, "refresh"
+    end
+    local undecided = false
+    for _, inst in ipairs(list) do
+        local usable, code, cached = true, "ok", false
+        if mode == "verify" then
+            usable, code, cached = verifier.verify(chute_id, inst, api_key)
+        end
+        if usable then
+            -- While the verifier answered, other requests may have used the
+            -- nonces, or the listing may have expired.
+            if #inst.nonces == 0 or ngx.now() >= listing.expires_at then
+                return nil, "refresh"
+            end
+            return take_from(chute_id, inst)
+        end
+        if code == "timeout" and not cached then
+            -- The verifier just ran out of time; asking about more instances in
+            -- this request would only add waits of the same length.
+            return nil, "refused", true, listing
+        end
+        if verifier.undecided(code) then
+            undecided = true
+        end
+    end
+    return nil, "refused", undecided, listing
 end
 
 --- Invalidate the cached listing of a chute for this API key.
@@ -354,43 +399,83 @@ function _M.release_instance(chute_id, instance_id)
     end
 end
 
+local function refusal(chute_id, undecided)
+    if undecided then
+        return "the attestation of the instances of chute " .. chute_id
+            .. " could not be checked; try again", "model_attestation_unavailable"
+    end
+    return "no listed instance of chute " .. chute_id .. " has an attested E2E key",
+        "model_attestation_failed"
+end
+
 --- Get an instance and nonce for a chute
 -- @param chute_id  Chute UUID
 -- @param api_key   API key
--- @return instance_info table {instance_id, e2e_pubkey}, nonce string
-function _M.get_nonce(chute_id, api_key)
+-- @param mode      e2ee_verifier.mode(): "verify", "unverified" or "refuse"
+-- @return instance_info {instance_id, e2e_pubkey, config_id, version}, nonce;
+--         or nil, nil, error message, error type (model_attestation_* or nil)
+function _M.get_nonce(chute_id, api_key, mode)
+    if mode == "refuse" then
+        -- Listing would only issue nonces for keys that can never be used.
+        return nil, nil, "no attestation verifier is configured (E2EE_VERIFIER_SOCKET)",
+            "model_attestation_unavailable"
+    end
     local key = cache_key(chute_id, api_key)
-    local inst, nonce = take_nonce(key, chute_id)
+
+    local inst, nonce, undecided, listing = take_nonce(key, chute_id, api_key, mode)
     if inst then
         return inst, nonce
     end
+    if nonce == "refused" then
+        -- A listing shorter than the sample is the whole eligible set: answer from it
+        -- until it expires. A full sample is listed again, at most every few seconds.
+        if #listing.instances < LISTING_SAMPLE_SIZE
+                or ngx.now() < listing.listed_at + UNVERIFIED_RELIST_SECONDS then
+            local message, kind = refusal(chute_id, undecided)
+            return nil, nil, message, kind
+        end
+        if nonce_cache[key] == listing then
+            nonce_cache[key] = nil
+        end
+    end
 
+    -- One listing fetch per (chute, key) at a time; the verifier runs outside the lock.
     local lock = listing_locks[key]
     if not lock then
         lock = semaphore.new(1)
         listing_locks[key] = lock
     end
-    local ok, err = lock:wait(LISTING_WAIT_SECONDS)
-    if not ok then
-        return nil, nil, "instance listing did not complete: " .. (err or "unknown")
-    end
-    -- Another request may have listed the chute while this one waited.
-    inst, nonce = take_nonce(key, chute_id)
-    if not inst then
-        local cached
-        cached, err = fetch_instances(chute_id, api_key)
-        if cached then
-            nonce_cache[key] = cached
-            inst, nonce = take_nonce(key, chute_id, true)
-            err = "no nonces available for chute " .. chute_id
+    for _ = 1, 2 do
+        local ok, err = lock:wait(LISTING_WAIT_SECONDS)
+        if not ok then
+            return nil, nil, "instance listing did not complete: " .. (err or "unknown")
         end
-    end
-    lock:post(1)
+        local fetched = false
+        local cached = nonce_cache[key]
+        if not cached or ngx.now() >= cached.expires_at then
+            cached, err = fetch_instances(chute_id, api_key)
+            if cached then
+                cached.listed_at = ngx.now()
+                nonce_cache[key] = cached
+                fetched = true
+            end
+        end
+        lock:post(1)
+        if not cached then
+            return nil, nil, err
+        end
 
-    if not inst then
-        return nil, nil, err
+        inst, nonce, undecided = take_nonce(key, chute_id, api_key, mode, fetched)
+        if inst then
+            return inst, nonce
+        end
+        if nonce == "refused" then
+            local message, kind = refusal(chute_id, undecided)
+            return nil, nil, message, kind
+        end
+        -- "refresh": another request's listing ran out meanwhile; list once more.
     end
-    return inst, nonce
+    return nil, nil, "no nonces available for chute " .. chute_id
 end
 
 --- The instance requests for a chute currently stay on (tests and logs).

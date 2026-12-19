@@ -2,8 +2,10 @@
 the image layout, and a local stand-in for the Chutes API (tests/stub/stub_chutes.py).
 
 Environment:
-    OPENRESTY_BIN     OpenResty binary (default: `openresty` on PATH)
-    E2EE_NATIVE_LIB   libe2ee.so (default: native/libe2ee.so; make -C native)
+    OPENRESTY_BIN       OpenResty binary (default: `openresty` on PATH)
+    E2EE_NATIVE_LIB     libe2ee.so (default: native/libe2ee.so; make -C native)
+    SIDECAR_PYTHON      a Python with chutes-attest installed, for the scripted verifier
+                        (tests/sidecar/scripted_sidecar.py; default: this interpreter)
 """
 
 from __future__ import annotations
@@ -20,6 +22,12 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 OPENRESTY_BIN = os.environ.get("OPENRESTY_BIN") or shutil.which("openresty")
 NATIVE_LIB = os.environ.get("E2EE_NATIVE_LIB") or str(REPO / "native" / "libe2ee.so")
+SIDECAR_PYTHON = os.environ.get("SIDECAR_PYTHON") or sys.executable
+
+
+def sidecar_available() -> bool:
+    return subprocess.run([SIDECAR_PYTHON, "-c", "import chutes_attest.e2e_verifier"],
+                          capture_output=True).returncode == 0
 
 
 def free_port() -> int:
@@ -71,6 +79,42 @@ class Stub:
             return []
         entries = [json.loads(line) for line in self.log_path.read_text().splitlines()]
         return [e for e in entries if e["path"].startswith(path_prefix)]
+
+    def stop(self) -> None:
+        if self.process.poll() is None:
+            self.process.terminate()
+            self.process.wait(timeout=10)
+        self.out.close()
+
+
+class Sidecar:
+    """The chutes-attest e2e-verifier server with scripted verdicts (tests/sidecar)."""
+
+    def __init__(self, root: Path, *args: str):
+        root.mkdir(parents=True, exist_ok=True)
+        self.root = root
+        self.socket = root / "verifier.sock"
+        self.script_path = root / "verdicts.json"
+        self.log_path = root / "verifier-calls.jsonl"
+        self.out = open(root / "sidecar.out", "ab")
+        self.process = subprocess.Popen(
+            [SIDECAR_PYTHON, str(REPO / "tests" / "sidecar" / "scripted_sidecar.py"),
+             "--socket", str(self.socket), "--script", str(self.script_path),
+             "--log", str(self.log_path), *args],
+            stdout=self.out, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + 20
+        while not self.socket.exists():
+            if self.process.poll() is not None or time.monotonic() > deadline:
+                raise AssertionError((root / "sidecar.out").read_text())
+            time.sleep(0.05)
+
+    def script(self, **script) -> None:
+        self.script_path.write_text(json.dumps(script))
+
+    def calls(self) -> list[dict]:
+        if not self.log_path.exists():
+            return []
+        return [json.loads(line) for line in self.log_path.read_text().splitlines()]
 
     def stop(self) -> None:
         if self.process.poll() is None:
