@@ -120,8 +120,8 @@ cffi==2.1.1 ; platform_python_implementation != 'PyPy' \
     --hash=sha256:fb92203a88b3d3053034db775110081c49d28be6551923805e039924093761e4 \
     --hash=sha256:fcd22650c908d7b7da162bbfaab594a1227a15d1643a98c68b122ac642fa2264
     # via cryptography
-chutes-attest @ https://github.com/chutesai/chutes-attest/archive/003d682e92cd35524a5470ae00a8ea1e28ae8f1f.tar.gz \
-    --hash=sha256:46dfc32754b712eb6e6ae34e0c74df0480ffa2884fc78d2cd50adeba786fa86c
+chutes-attest @ https://github.com/chutesai/chutes-attest/releases/download/v0.12.0/chutes_attest-0.12.0-py3-none-any.whl#sha256=8be4aebe7ad533fe90863308d7633fc2b9edc9bfe68a05fff6272e4064c7d1a1 \
+    --hash=sha256:8be4aebe7ad533fe90863308d7633fc2b9edc9bfe68a05fff6272e4064c7d1a1
     # via -r verifier/requirements.in
 colorama==0.4.6 ; sys_platform == 'win32' \
     --hash=sha256:08695f5cb7ed6e0531a20572697297273c47b8cae5a63ffc6d6ed5c201be6e44 \

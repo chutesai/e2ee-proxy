@@ -16,8 +16,8 @@
 --             (info "e2e-stream-v1"); each chunk is nonce || ciphertext || tag
 --             under the derived stream key.
 --
--- v1 uses no additional authenticated data; seal/open take one for later
--- protocol versions.
+-- v1 uses no additional authenticated data; seal and open take it as a
+-- parameter.
 --
 -- The library is /usr/local/openresty/lib/libe2ee.so, or E2EE_NATIVE_LIB.
 --

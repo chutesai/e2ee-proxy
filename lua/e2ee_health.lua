@@ -2,6 +2,8 @@
 -- e2ee_health.lua - GET /health: {"status": "ok"} and the posture the proxy runs
 -- with, so a client can check it:
 --
+--   version                  the proxy's version (the image's E2EE_PROXY_VERSION;
+--                            null outside the image)
 --   posture                  "verify" (only attested E2E keys), "unverified"
 --                            (E2EE_ALLOW_UNVERIFIED_KEYS) or "refuse" (no verifier)
 --   non_confidential_models  "refused", or "unverified" (ALLOW_NON_CONFIDENTIAL)
@@ -37,6 +39,7 @@ end
 function _M.document()
     local doc = {
         status = "ok",
+        version = setting("E2EE_PROXY_VERSION") or cjson.null,
         posture = verifier.mode(true),
         non_confidential_models = verifier.mode(false) == "unverified" and "unverified" or "refused",
         verifier = cjson.null,

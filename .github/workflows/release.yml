@@ -1,0 +1,160 @@
+name: Release
+
+# Publishes parachutes/e2ee-proxy:<version> to Docker Hub, and :latest when <version> is the
+# highest published version. Runs for a tag v<version> only: pushed, or started by hand on that tag
+# (Actions, "Run workflow", choose the tag). First the whole CI runs on the tagged commit; then the
+# image is built twice without cache, and only when both builds are identical is the first one
+# smoke-tested and pushed with its built digest, which is checked after the push. A version that
+# is already published with another digest is refused.
+#
+# The release commit must name the version in CHANGELOG.md ("## <version>") and the Dockerfile
+# (ARG VERSION=<version>), and its README must not call the version unpublished.
+#
+# Needs DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (a Docker Hub access token with write access to
+# parachutes/e2ee-proxy) as secrets of the "release" environment (or of the repository). Give the
+# environment required reviewers and limit it to tags v*, so only an approved tag run can read them.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  IMAGE: docker.io/parachutes/e2ee-proxy
+
+jobs:
+  ci:
+    name: CI
+    if: github.repository == 'chutesai/e2ee-proxy' && startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: Build twice, compare, smoke-test, publish
+    needs: ci
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 60
+    env:
+      # No provenance or SBOM attestations: they carry build IDs and times.
+      BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Version
+        id: version
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          version=${REF#refs/tags/v}
+          if [ "$REF" = "$version" ] || ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "not a release tag: '$REF' (v<major>.<minor>.<patch>)"
+            exit 1
+          fi
+          if ! grep -qx "ARG VERSION=$version" Dockerfile; then
+            echo "the Dockerfile's VERSION is not $version"
+            exit 1
+          fi
+          if ! grep -qx "## $version" CHANGELOG.md; then
+            echo "CHANGELOG.md has no heading '## $version'"
+            exit 1
+          fi
+          if grep -q "not published as an image" README.md; then
+            echo "README.md still calls this version unpublished"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+      - name: Build twice without cache
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          for i in 1 2; do
+            docker buildx build --no-cache --platform linux/amd64 --provenance=false --sbom=false \
+              --build-arg SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" --build-arg VERSION="$VERSION" \
+              --output "type=oci,dest=$RUNNER_TEMP/image$i.tar,rewrite-timestamp=true,name=e2ee-proxy:release" .
+          done
+      - name: Compare
+        id: compare
+        working-directory: ${{ runner.temp }}
+        run: |
+          for i in 1 2; do
+            mkdir -p "oci$i" && tar -xf "image$i.tar" -C "oci$i"
+            jq -e '(.manifests | length) == 1
+                   and .manifests[0].mediaType == "application/vnd.oci.image.manifest.v1+json"' \
+              "oci$i/index.json" > /dev/null
+            jq -r '.manifests[0].digest' "oci$i/index.json" > "manifest$i.txt"
+          done
+          if ! cmp -s manifest1.txt manifest2.txt; then
+            echo "The two builds differ: $(cat manifest1.txt) and $(cat manifest2.txt)"
+            exit 1
+          fi
+          echo "digest=$(cat manifest1.txt)" >> "$GITHUB_OUTPUT"
+          echo "Reproducible: $(cat manifest1.txt)"
+      - name: Smoke test
+        run: |
+          loaded=$(docker load -i "$RUNNER_TEMP/image1.tar")
+          echo "$loaded"
+          if ! docker image inspect e2ee-proxy:release > /dev/null 2>&1; then
+            docker tag "$(sed -n 's/^Loaded image ID: //p' <<< "$loaded" | tail -1)" e2ee-proxy:release
+          fi
+          bash tests/image/smoke.sh e2ee-proxy:release
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo
+      - name: Publish
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          DIGEST: ${{ steps.compare.outputs.digest }}
+        run: |
+          if [ -z "$DOCKERHUB_USERNAME" ] || [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo "the secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN are not set"
+            exit 1
+          fi
+          printf '%s' "$DOCKERHUB_TOKEN" \
+            | skopeo login --username "$DOCKERHUB_USERNAME" --password-stdin docker.io
+          trap 'skopeo logout docker.io' EXIT
+          digest_of() {
+            local manifest
+            manifest=$(skopeo inspect --raw "docker://$IMAGE:$1" 2>/dev/null) || return 1
+            echo "sha256:$(printf '%s' "$manifest" | sha256sum | cut -d' ' -f1)"
+          }
+          # A published version is never replaced by other bytes.
+          if existing=$(digest_of "$VERSION"); then
+            if [ "$existing" != "$DIGEST" ]; then
+              echo "$IMAGE:$VERSION is already published as $existing, not the built $DIGEST"
+              exit 1
+            fi
+          fi
+          # latest moves only to the highest published version.
+          highest=$( { skopeo list-tags "docker://$IMAGE" 2>/dev/null | jq -r '.Tags[]?' || true; \
+                       echo "$VERSION"; } | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          tags=("$VERSION")
+          if [ "$highest" = "$VERSION" ]; then
+            tags+=(latest)
+          fi
+          for tag in "${tags[@]}"; do
+            skopeo copy --preserve-digests "oci-archive:$RUNNER_TEMP/image1.tar" "docker://$IMAGE:$tag"
+            published=$(digest_of "$tag")
+            if [ "$published" != "$DIGEST" ]; then
+              echo "$IMAGE:$tag is $published, not the built $DIGEST"
+              exit 1
+            fi
+          done
+          echo "Published $IMAGE as ${tags[*]}: $DIGEST"

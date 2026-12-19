@@ -36,7 +36,6 @@ local function send_error(status, message, error_type, upstream_status)
 end
 
 function _M.handle()
-    -- Read request body
     ngx.req.read_body()
     local body = ngx.req.get_body_data()
     if not body then

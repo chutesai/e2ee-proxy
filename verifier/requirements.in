@@ -1,6 +1,7 @@
-# The attestation verifier bundled in the image: chutes-attest at a pinned commit.
+# The attestation verifier bundled in the image: chutes-attest v0.12.0, the wheel
+# published with the release (pinned by hash in requirements.txt). Every package is
+# a wheel, so nothing is built (uv pip install --no-build).
 # Regenerate requirements.txt with:
 #   uv pip compile --universal --python-version 3.12 --generate-hashes \
 #       verifier/requirements.in -o verifier/requirements.txt
-# The source archive is built with the backend pinned in build-constraints.txt.
-chutes-attest @ https://github.com/chutesai/chutes-attest/archive/003d682e92cd35524a5470ae00a8ea1e28ae8f1f.tar.gz
+chutes-attest @ https://github.com/chutesai/chutes-attest/releases/download/v0.12.0/chutes_attest-0.12.0-py3-none-any.whl#sha256=8be4aebe7ad533fe90863308d7633fc2b9edc9bfe68a05fff6272e4064c7d1a1

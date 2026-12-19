@@ -11,9 +11,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import socket
-import threading
-import time
 import urllib.request
 from pathlib import Path
 
@@ -94,6 +91,7 @@ def test_health_reports_the_posture(stack):
                                    "E2EE_MEASUREMENTS_SHA256": "00" * 32})
     status, _, health = request(proxy, "/health")
     assert status == 200 and health["status"] == "ok"
+    assert health["version"] is None  # set by the image only
     assert health["posture"] == "verify" and health["non_confidential_models"] == "refused"
     verifier = health["verifier"]
     assert verifier["kind"] == "configured" and verifier["reachable"] is True
@@ -162,79 +160,48 @@ def test_only_pinned_models_are_served(stack, tmp_path):
     assert not stub.calls("/v1/models")
 
 
-class CraftedVerifier:
-    """A verifier socket that passes every instance with a fixed layout and workload."""
-
-    def __init__(self, path: Path, answer: dict):
-        self.answer = answer
-        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.server.bind(str(path))
-        self.server.listen(16)
-        threading.Thread(target=self.serve, daemon=True).start()
-
-    def serve(self):
-        while True:
-            try:
-                conn, _ = self.server.accept()
-            except OSError:
-                return
-            head = b""
-            while b"\r\n\r\n" not in head:
-                chunk = conn.recv(4096)
-                if not chunk:
-                    break
-                head += chunk
-            if head.startswith(b"GET /v1/health"):
-                body = {"api": "chutes.e2e-verifier.v1", "status": "ok", "timeout_seconds": 5}
-            else:
-                body = {"api": "chutes.e2e-verifier.v1", "verified": True, "code": "ok",
-                        "valid_until": time.strftime("%Y-%m-%dT%H:%M:%SZ",
-                                                     time.gmtime(time.time() + 600)),
-                        **self.answer}
-            data = json.dumps(body).encode()
-            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                         + f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n".encode()
-                         + data)
-            conn.close()
-
-    def stop(self):
-        self.server.close()
+WORKLOAD = {"chute_id": CHUTE, "config_id": "c0nf1g00-0000-4000-8000-000000000001",
+            "image_digest": DIGEST}
 
 
-@pytest.mark.parametrize("answer,ok", [
-    ({"layout": "bound", "workload": {"chute_id": CHUTE, "image_digest": DIGEST}}, True),
-    ({"layout": "bound", "workload": {"chute_id": CHUTE, "image_digest": OTHER_DIGEST}}, False),
-    ({"layout": "unbound"}, False),
-    ({"layout": "bound"}, False),  # a verifier that does not report the image
+@pytest.mark.parametrize("workload,ok,code", [
+    (WORKLOAD, True, None),
+    ({**WORKLOAD, "image_digest": OTHER_DIGEST}, False, "image_not_pinned"),
+    ({**WORKLOAD, "chute_id": OTHER_CHUTE}, False, "workload_chute"),
+    (None, False, "image_unreported"),  # a quote that binds no workload
 ])
-def test_pinned_image_digests(stack, tmp_path, answer, ok):
+def test_pinned_image_digests(stack, tmp_path, workload, ok, code):
+    # The verifier server answers with the attested workload as chutes-attest does.
     pins = pin_file(tmp_path, {MODEL: {"chute_id": CHUTE, "image_digests": [DIGEST]}})
-    crafted = CraftedVerifier(tmp_path / "crafted.sock", answer)
-    try:
-        stub, _, proxy = stack(sidecar=False, env={
-            "E2EE_PINS": str(pins), "E2EE_VERIFIER_SOCKET": str(tmp_path / "crafted.sock")})
-        status, _, body = request(proxy, "/v1/chat/completions", chat())
-        if ok:
-            assert status == 200
-        else:
-            assert status == 503 and body["error"]["type"] == "model_attestation_failed"
-            assert not stub.calls("/e2e/invoke")
-            if "workload" not in answer:
-                assert "need a bound quote" in proxy.output()
-    finally:
-        crafted.stop()
-
-
-def test_image_pins_with_the_bundled_verifiers_answer_are_refused(stack, tmp_path):
-    # The scripted verifier answers as the bundled chutes-attest does: a pass with a bound
-    # layout and no workload in the answer. Image pins then refuse the instance.
-    pins = pin_file(tmp_path, {MODEL: {"chute_id": CHUTE, "image_digests": [DIGEST]}})
-    stub, side, proxy = stack(env={"E2EE_PINS": str(pins)})
+    script = {"verdicts": {f"{CHUTE}|{INSTANCE}": "ok"}}
+    if workload:
+        script["workloads"] = {f"{CHUTE}|{INSTANCE}": workload}
+    stub, side, proxy = stack(script=script, env={"E2EE_PINS": str(pins)})
     status, _, body = request(proxy, "/v1/chat/completions", chat())
-    assert status == 503 and body["error"]["type"] == "model_attestation_failed"
-    assert not stub.calls("/e2e/invoke") and side.calls()
-    log = proxy.output()
-    assert "pins image digests" in log and "is not verified: image_unreported" in log
+    if ok:
+        assert status == 200 and len(stub.calls("/e2e/invoke")) == 1
+    else:
+        assert status == 503 and body["error"]["type"] == "model_attestation_failed"
+        assert not stub.calls("/e2e/invoke")
+        assert f"is not verified: {code}" in proxy.output()
+
+
+def test_a_clock_behind_is_reported_as_such(stack):
+    stub, side, proxy = stack(script={"default": "clock"})
+    status, _, body = request(proxy, "/v1/chat/completions", chat())
+    assert status == 503 and body["error"]["type"] == "model_attestation_unavailable"
+    assert "clock is behind" in body["error"]["message"]
+    assert "set the system clock" in proxy.output()
+    assert not stub.calls("/e2e/invoke")
+
+
+def test_a_pass_is_logged_with_its_gpu_count(stack):
+    stub, side, proxy = stack(script={"verdicts": {f"{CHUTE}|{INSTANCE}": "ok"},
+                                      "gpu": {"attested": 1, "of": 8, "mode": "nvle",
+                                              "one_gpu": True}})
+    assert request(proxy, "/v1/chat/completions", chat())[0] == 200
+    assert f"instance {INSTANCE} of chute {CHUTE} is verified: GPUs attested 1 of 8" \
+        in proxy.output()
 
 
 def test_image_pins_cannot_be_combined_with_unverified_keys(tmp_path):

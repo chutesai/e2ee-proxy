@@ -27,9 +27,9 @@
 --     before that ends with an e2e_stream_incomplete error;
 --   - stops reading when the client has gone away.
 --
--- What v1 cannot show: a dropped or reordered chunk in the middle of a stream
--- (chunks carry no sequence number), and so chunks dropped before a forwarded
--- sealed [DONE]. E2EE_STREAM_MODE=buffered avoids streams.
+-- v1 chunks carry no sequence number, so the relay decides which chunks inside a
+-- choice arrive and in what order (also before a sealed [DONE] it forwards);
+-- E2EE_STREAM_MODE=buffered seals the whole answer as one piece.
 --
 
 local cjson = require("cjson.safe").new()

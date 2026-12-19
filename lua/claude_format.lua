@@ -93,7 +93,8 @@ end
 local TOOL_CHOICE = { auto = "auto", any = "required", none = "none" }
 
 --- tool_choice: {"type": "auto" | "any" | "none" | "tool", "name": ...,
--- "disable_parallel_tool_use": bool} (the older bare strings are accepted).
+-- "disable_parallel_tool_use": bool}; the bare strings "auto", "any" and "none"
+-- are accepted too.
 -- @return the chat-completions tool_choice (or nil), parallel_tool_calls (or
 --         nil); or nil, nil, an error message
 local function map_tool_choice(choice)
