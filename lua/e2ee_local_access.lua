@@ -91,10 +91,14 @@ function _M.check()
     end
 end
 
---- Header filter: no content sniffing; drop every upstream CORS header; add ours
--- for an allowed origin.
+--- Header filter: no content sniffing; X-E2EE-Key on an E2E answer ("attested"
+-- or "unverified", set by lua/e2ee_handler.lua); drop every upstream CORS
+-- header; add ours for an allowed origin.
 function _M.header_filter()
     ngx.header["X-Content-Type-Options"] = "nosniff"
+    if ngx.ctx.e2ee_key and ngx.status == 200 then
+        ngx.header["X-E2EE-Key"] = ngx.ctx.e2ee_key
+    end
     for _, name in ipairs({
         "Access-Control-Allow-Origin", "Access-Control-Allow-Methods",
         "Access-Control-Allow-Headers", "Access-Control-Allow-Credentials",
