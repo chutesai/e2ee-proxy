@@ -26,6 +26,7 @@
 
 local http = require("resty.http")
 local cjson = require("cjson.safe")
+local upstream = require("e2ee_http")
 
 local _M = {}
 
@@ -36,6 +37,7 @@ local DEFAULT_WAIT_SECONDS = 32
 local MAX_WAIT_SECONDS = 180
 local HEALTH_RETRY_SECONDS = 10
 local MAX_ENTRIES = 2048
+local MAX_ANSWER_BYTES = 1024 * 1024
 
 -- The codes the verifier answers with; "unavailable" and "timeout" mean that no
 -- decision was made (anything not "ok" is not verified).
@@ -130,7 +132,7 @@ local function request(path, query, headers, timeout_seconds)
         return nil, "verifier request failed: " .. (err or "unknown")
     end
     local body
-    body, err = res:read_body()
+    body, err = upstream.read_body(res, MAX_ANSWER_BYTES)
     httpc:close()
     if not body then
         return nil, "verifier answer unreadable: " .. (err or "unknown")

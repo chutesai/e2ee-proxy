@@ -13,7 +13,8 @@ It serves the three routes the proxy calls:
 
 Streams are sealed chunk by chunk ("e2e-stream-v1"), and every chunk carries usage, as
 production instances send it; the relay's plaintext usage lines are not sent (the API
-drops them unless asked). The answer echoes the last user message.
+drops them unless asked). The answer echoes the last user message, once per choice (the
+request's n; a stream sends the choices one after the other).
 
 Behaviour switches (for tests), as a JSON object in the file named by --behaviour,
 re-read on every request:
@@ -24,11 +25,18 @@ re-read on every request:
     {"instance_status": {"<instance id>": S}}   that instance answers /e2e/invoke with S
     {"status_detail": "..."}   the detail of those answers (default: at maximum capacity)
     {"models_status": S}       /v1/models answers S
+    {"models_extra": [entry]}  add these entries to the model list
+    {"listing_extra": [entry]} add these entries to every listing
+    {"listing_padding": N}     add a member of N bytes to every listing
+    {"bad_nonces": true}       list a nonce with CR/LF in it before the real ones
 
     {"truncate_after": N}      end the stream after N sealed chunks, with no final chunk
     {"inject_plain": [line]}   add these plaintext SSE lines after the first sealed chunk
     {"duplicate_chunk": N}     send sealed chunk N twice
+    {"drop_chunks": [N, ...]}  do not send these sealed chunks
     {"status": S, "body": B}   answer /e2e/invoke with status S and body B
+    {"status": S, "raw_body": T, "content_type": C}   ... with the text T as type C (UTF-8;
+                               a lone surrogate U+DCNN is the byte NN)
     {"sealed_error": S}        answer with status S and {"detail": <sealed error blob>}
     {"garbage_answer": true}   answer a non-streaming request with bytes that do not open
     {"no_finish": true}        never send finish_reason
@@ -173,6 +181,7 @@ class Handler(BaseHTTPRequestHandler):
                  "confidential_compute": True},
                 {"id": PLAIN_MODEL, "object": "model", "chute_id": PLAIN_CHUTE_ID,
                  "confidential_compute": False},
+                *behaviour.get("models_extra", []),
             ]}, {"Access-Control-Allow-Origin": "*"})
             return
         if self.path.startswith("/e2e/instances/"):
@@ -186,16 +195,20 @@ class Handler(BaseHTTPRequestHandler):
             listed = list(self.state["instances"].values())
             random.shuffle(listed)
             owner = (self.headers.get("Authorization", ""), chute_id)
-            self.send_json(200, {"instances": [{
+            bad = ["bad\r\nX-Extra: from-the-listing"] if behaviour.get("bad_nonces") else []
+            listing = {"instances": [{
                 "instance_id": instance.instance_id,
                 "e2e_pubkey": base64.b64encode(
                     b"\xff" * 1184 if behaviour.get("bad_key") == instance.instance_id
                     else instance.pk).decode(),
-                "nonces": instance.issue(owner),
+                "nonces": bad + instance.issue(owner),
                 "config_id": "c0nf1g00-0000-4000-8000-000000000001",
                 "version": "stub-1",
-            } for instance in listed[:5]], "nonce_expires_in": ttl,
-                "nonce_expires_at": int(time.time()) + ttl})
+            } for instance in listed[:5]] + behaviour.get("listing_extra", []),
+                "nonce_expires_in": ttl, "nonce_expires_at": int(time.time()) + ttl}
+            if behaviour.get("listing_padding"):
+                listing["padding"] = "x" * behaviour["listing_padding"]
+            self.send_json(200, listing)
             return
         self.send_json(404, {"detail": "Not Found"})
 
@@ -226,6 +239,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(status, {"detail": detail})
             return
 
+        if "status" in behaviour and "raw_body" in behaviour:
+            data = behaviour["raw_body"].encode("utf-8", "surrogateescape")
+            self.send_response(behaviour["status"])
+            self.send_header("Content-Type", behaviour.get("content_type", "text/plain"))
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if "status" in behaviour:
             self.send_json(behaviour["status"], behaviour.get("body", {"detail": "stub error"}))
             return
@@ -248,12 +269,13 @@ class Handler(BaseHTTPRequestHandler):
         model = body.get("model", MODEL)
         usage = {"prompt_tokens": 7, "completion_tokens": len(text.split()),
                  "total_tokens": 7 + len(text.split())}
+        choices = body.get("n") if isinstance(body.get("n"), int) and body["n"] > 1 else 1
         if not body.get("stream"):
             answer = {
                 "id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion",
                 "created": int(time.time()), "model": model,
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
-                             "finish_reason": "stop"}],
+                "choices": [{"index": index, "message": {"role": "assistant", "content": text},
+                             "finish_reason": "stop"} for index in range(choices)],
                 "usage": usage,
             }
             sealed = seal_v1(response_pk, gzip.compress(json.dumps(answer).encode()), b"e2e-resp-v1")
@@ -263,9 +285,9 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(sealed)
             return
-        self.stream(response_pk, text, model, usage, body, behaviour)
+        self.stream(response_pk, text, model, usage, choices, behaviour)
 
-    def stream(self, response_pk: bytes, text: str, model: str, usage: dict, body: dict,
+    def stream(self, response_pk: bytes, text: str, model: str, usage: dict, choices: int,
                behaviour: dict) -> None:
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -297,20 +319,23 @@ class Handler(BaseHTTPRequestHandler):
         chunk_id = "chatcmpl-" + uuid.uuid4().hex
         created = int(time.time())
 
-        def event(delta: dict, finish=None, with_usage=True, choices=True) -> bytes:
+        def event(delta: dict, finish=None, with_usage=True, choices=True, index=0) -> bytes:
             value = {"id": chunk_id, "object": "chat.completion.chunk", "created": created,
                      "model": model,
-                     "choices": [{"index": 0, "delta": delta, "finish_reason": finish}] if choices else []}
+                     "choices": [{"index": index, "delta": delta, "finish_reason": finish}]
+                     if choices else []}
             if with_usage:
                 value["usage"] = usage
             return f"data: {json.dumps(value)}\n\n".encode()
 
-        plaintexts = [event({"role": "assistant", "content": ""})]
+        plaintexts = []
         words = text.split(" ")
-        for i, word in enumerate(words):
-            plaintexts.append(event({"content": word if i == 0 else " " + word}))
-        if not behaviour.get("no_finish"):
-            plaintexts.append(event({}, finish="stop"))
+        for index in range(choices):
+            plaintexts.append(event({"role": "assistant", "content": ""}, index=index))
+            for i, word in enumerate(words):
+                plaintexts.append(event({"content": word if i == 0 else " " + word}, index=index))
+            if not behaviour.get("no_finish"):
+                plaintexts.append(event({}, finish="stop", index=index))
         plaintexts.append(event({}, choices=False))  # the include_usage chunk
         if not behaviour.get("no_done"):
             plaintexts.append(b"data: [DONE]\n\n")
@@ -321,6 +346,8 @@ class Handler(BaseHTTPRequestHandler):
         for index, plaintext in enumerate(plaintexts):
             if "truncate_after" in behaviour and sent >= behaviour["truncate_after"]:
                 break
+            if index in behaviour.get("drop_chunks", []):
+                continue
             line = sealed_line(plaintext, tamper=behaviour.get("tamper_chunk") == index)
             time.sleep(behaviour.get("chunk_delay", 0))
             try:

@@ -19,7 +19,7 @@ local ERROR_TYPES = {
     [503] = "overloaded_error",
 }
 
-local function send_error(status, message, error_type)
+local function send_error(status, message, error_type, upstream_status)
     ngx.status = status
     ngx.header.content_type = "application/json"
     ngx.say(cjson.encode({
@@ -27,6 +27,7 @@ local function send_error(status, message, error_type)
         error = {
             type = error_type or ERROR_TYPES[status] or "api_error",
             message = message,
+            status = upstream_status,
         },
     }))
     return ngx.exit(status)
@@ -51,17 +52,18 @@ function _M.handle()
         return send_error(400, "missing request body")
     end
 
-    local claude_body = cjson.decode(body)
-    if not claude_body then
+    local claude_body, err = cjson.decode(body)
+    if claude_body == nil then
         return send_error(400, "invalid JSON body")
     end
-
-    local model = claude_body.model
-    if not model then
-        return send_error(400, "missing 'model' field")
+    claude_body, err = e2ee.check_payload(claude_body)
+    if not claude_body then
+        return send_error(400, err)
     end
+    local model = claude_body.model
 
-    local api_key, err = e2ee.get_api_key()
+    local api_key
+    api_key, err = e2ee.get_api_key()
     if not api_key then
         return send_error(401, err)
     end
@@ -79,13 +81,8 @@ function _M.handle()
         )
 
         if not decrypted then
-            if round_err.raw then
-                ngx.status = round_err.status
-                ngx.header.content_type = round_err.content_type or "application/json"
-                ngx.print(round_err.message)
-                return
-            end
-            return send_error(round_err.status, round_err.message, round_err.type)
+            return send_error(round_err.status, round_err.message, round_err.type,
+                            round_err.upstream_status)
         end
 
         -- Translate response back to Claude format
@@ -138,13 +135,8 @@ function _M.handle()
             })
 
         if round_err then
-            if round_err.raw then
-                ngx.status = round_err.status
-                ngx.header.content_type = round_err.content_type or "application/json"
-                ngx.print(round_err.message)
-            else
-                send_error(round_err.status, round_err.message, round_err.type)
-            end
+            send_error(round_err.status, round_err.message, round_err.type,
+                     round_err.upstream_status)
         end
     end
 end
