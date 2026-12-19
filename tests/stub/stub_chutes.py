@@ -30,8 +30,15 @@ re-read on every request:
     {"duplicate_chunk": N}     send sealed chunk N twice
     {"status": S, "body": B}   answer /e2e/invoke with status S and body B
     {"sealed_error": S}        answer with status S and {"detail": <sealed error blob>}
+    {"garbage_answer": true}   answer a non-streaming request with bytes that do not open
     {"no_finish": true}        never send finish_reason
     {"no_done": true}          never send the sealed [DONE]
+    {"chunk_before_init": true}   send a sealed chunk before e2e_init
+    {"double_init": true}      send e2e_init twice
+    {"tamper_chunk": N}        change one byte of sealed chunk N
+    {"crlf": true}             end the relay's lines with \r\n
+    {"merge_chunks": true}     seal two events in each chunk
+    {"chunk_delay": S}         wait S seconds before each sealed chunk
 
 Each request is appended to --log as one JSON line (path, headers without the
 Authorization value, and the opened request body).
@@ -228,6 +235,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(behaviour["sealed_error"], {"detail": base64.b64encode(sealed).decode()})
             return
 
+        if behaviour.get("garbage_answer") and not body.get("stream"):
+            junk = os.urandom(1200)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(junk)))
+            self.end_headers()
+            self.wfile.write(junk)
+            return
+
         text = "echo: " + last_user_text(body)
         model = body.get("model", MODEL)
         usage = {"prompt_tokens": 7, "completion_tokens": len(text.split()),
@@ -262,7 +278,21 @@ class Handler(BaseHTTPRequestHandler):
 
         mlkem_ct, shared = ml_kem_768.encrypt(response_pk)
         key = ChaCha20Poly1305(derive(shared, mlkem_ct, b"e2e-stream-v1"))
-        write(f'data: {json.dumps({"e2e_init": base64.b64encode(mlkem_ct).decode()})}\n\n'.encode())
+        newline = "\r\n" if behaviour.get("crlf") else "\n"
+
+        def sealed_line(plaintext: bytes, tamper: bool = False) -> bytes:
+            nonce = os.urandom(12)
+            blob = bytearray(nonce + key.encrypt(nonce, plaintext, None))
+            if tamper:
+                blob[20] ^= 1
+            return f'data: {json.dumps({"e2e": base64.b64encode(bytes(blob)).decode()})}{newline}{newline}'.encode()
+
+        if behaviour.get("chunk_before_init"):
+            write(sealed_line(b"data: {}\n\n"))
+        init = f'data: {json.dumps({"e2e_init": base64.b64encode(mlkem_ct).decode()})}{newline}{newline}'.encode()
+        write(init)
+        if behaviour.get("double_init"):
+            write(init)
 
         chunk_id = "chatcmpl-" + uuid.uuid4().hex
         created = int(time.time())
@@ -285,19 +315,26 @@ class Handler(BaseHTTPRequestHandler):
         if not behaviour.get("no_done"):
             plaintexts.append(b"data: [DONE]\n\n")
 
+        if behaviour.get("merge_chunks"):
+            plaintexts = [b"".join(plaintexts[i:i + 2]) for i in range(0, len(plaintexts), 2)]
         sent = 0
         for index, plaintext in enumerate(plaintexts):
             if "truncate_after" in behaviour and sent >= behaviour["truncate_after"]:
                 break
-            nonce = os.urandom(12)
-            line = f'data: {json.dumps({"e2e": base64.b64encode(nonce + key.encrypt(nonce, plaintext, None)).decode()})}\n\n'
-            write(line.encode())
+            line = sealed_line(plaintext, tamper=behaviour.get("tamper_chunk") == index)
+            time.sleep(behaviour.get("chunk_delay", 0))
+            try:
+                write(line)
+            except OSError:
+                self.state["closed_early"] = self.state.get("closed_early", 0) + 1
+                self.record({"closed_by_client_after": sent})
+                return
             if behaviour.get("duplicate_chunk") == index:
-                write(line.encode())
+                write(line)
             sent += 1
             if index == 0:
                 for plain in behaviour.get("inject_plain", []):
-                    write(f"{plain}\n\n".encode())
+                    write(f"{plain}{newline}{newline}".encode())
         write(b"")
 
 

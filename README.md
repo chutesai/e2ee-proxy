@@ -167,6 +167,7 @@ docker cp <container>:/data/tls/ca.pem ./e2ee-proxy-ca.pem
 | `E2EE_MEASUREMENTS` | The verifier's measurement source: `live` (the API's published list) or a file | `live` |
 | `E2EE_GPU_ATTESTATION` | GPU attestation by NVIDIA's service: `nras`, or `off` | `nras` |
 | `E2EE_REQUIRE_WORKLOAD_BINDING` | `true` refuses instances whose quote does not bind the chute and image | `false` |
+| `E2EE_STREAM_MODE` | `stream` relays streams as they come; `buffered` asks the instance for a complete answer and streams it from the proxy (see [Streams](#streams)) | `stream` |
 | `CHUTES_API_BASE` | Instance listing and `/e2e/invoke` | `https://api.chutes.ai` |
 | `CHUTES_MODELS_BASE` | The model list (`/v1/models`) | `https://llm.chutes.ai` |
 
@@ -193,12 +194,13 @@ make -C native test                    # C known-answer tests (make -C native as
 pip install -r tests/requirements.txt
 python -m pytest tests/crypto          # libe2ee and lua/e2ee_crypto.lua against pqcrypto and pyca/cryptography
 OPENRESTY_BIN=/usr/local/openresty/bin/openresty SIDECAR_PYTHON=/path/to/python-with-chutes-attest \
-    python3.13 -m pytest tests/listener tests/proxy tests/verify
+    python3.13 -m pytest tests
 ```
 
 - **Crypto.** The C tests check ML-KEM-768 against derandomized known answers from an independent FIPS 203 implementation, ChaCha20-Poly1305 and HKDF against the RFC 8439 and RFC 5869 vectors, and the failure paths (changed tag or additional data, key checks, gzip bounds). The Python tests run ML-KEM and the AEAD both ways against `pqcrypto` and `cryptography`, and the v1 envelope both ways between the Lua module and a reference of the instance side. `tests/crypto/make_vectors.py` regenerates the fixed vectors.
 - **Listener.** The listener tests start `entrypoint.sh` with a local OpenResty and check the listener modes, the Host allowlist, CORS, that the TLS key is read only at start, and that the local CA's certificate passes Python 3.13's strict verification.
 - **Verified keys.** `tests/verify` runs the proxy against the chutes-attest verifier's socket server with scripted verdicts (`tests/sidecar/scripted_sidecar.py`; `SIDECAR_PYTHON` names a Python with chutes-attest installed, for example from `verifier/requirements.txt`), and `tests/verify/verifier_runtime.lua` checks the verifier client, its caches and the instance choice under `resty`.
+- **Streams.** `tests/stream` checks cut, repeated and relay-injected stream content, the completion rule, the usage rules for all three APIs, the buffered mode, answers that do not open and sealed error details; `tests/stream/stream_unit.lua` checks the event rules and the buffered-mode synthesis (tool calls, reasoning) under `resty`.
 - **Proxy.** `tests/proxy` runs the proxy against `tests/stub/stub_chutes.py`, a local stand-in for the Chutes API and its E2E v1 instances: requests and streams end to end, the model list passthrough, model and chute-UUID resolution, instance affinity, and logs.
 
 ## Verified E2E keys
@@ -228,6 +230,21 @@ The bundled verifier needs outbound HTTPS to the evidence origin (`CHUTES_EVIDEN
 **Unverified keys.** `E2EE_ALLOW_UNVERIFIED_KEYS=true` turns verification off: the API's listing alone decides which key a request is encrypted to, as before this check existed. The proxy warns at start and on every request.
 
 **Models that are not confidential.** Only models with `confidential_compute: true` in `/v1/models` (typically suffixed with `-TEE`) are served. A chute UUID given as the model is looked up in the same list by its `chute_id` and checked the same way; an unknown UUID is refused. If the model list cannot be fetched and no copy from the last hour is cached, the request fails with `502` and the fetch error. `ALLOW_NON_CONFIDENTIAL=true` still lets models through that are not listed as confidential; such an instance cannot be attested, so this now means unverified keys for those models only (with a warning per request). The API's model list then decides which models get unverified keys: a model it does not mark confidential, or a chute UUID it does not list, is sent without verification. It is deprecated and will be removed.
+
+## Streams
+
+The relay passes the instance's sealed stream on line by line. The proxy uses only the two kinds of line the E2E protocol defines (`e2e_init`, then `e2e` chunks); any other line the relay sends (plaintext usage, error text) is not authenticated, so it is ignored and never reaches the client. The proxy also:
+
+- refuses a chunk before the stream's start, a second start, a chunk that does not open, and a chunk it has already seen;
+- ends the client's stream with `data: [DONE]` only after the instance's sealed `[DONE]`, or after every choice (`n`) has had a `finish_reason`. A stream that breaks off before that ends with an error event (`e2e_stream_incomplete`) and no `[DONE]`, so a connection that drops mid-answer is not taken for a complete answer. On `/v1/messages` and `/v1/responses` it is an `error` event, without the closing events. (Chunks dropped by the relay before a forwarded sealed `[DONE]` are not detected; see below.);
+- sends usage as the client asked: Chutes instances add usage to every chunk, so the proxy removes it from chunks with `choices`, keeps the final usage chunk only with `stream_options.include_usage`, and keeps per-chunk usage only with both `include_usage` and `continuous_usage_stats`. The usage member is removed from the event's text; every other byte is sent as the instance wrote it. `/v1/messages` and `/v1/responses` report usage in their own events, as those APIs do;
+- closes the stream from the instance when the client goes away.
+
+`E2EE_STREAM_MODE=buffered` asks the instance for a complete answer (one sealed blob; only the request's `stream` and `stream_options` members change) and makes the stream from it in the proxy: the whole answer is authenticated as one piece. The cost: nothing reaches the client until the answer is complete, and the whole generation must finish within the proxy's 5-minute read timeout.
+
+A non-streaming answer that does not open under the request's key is answered `502` (`e2e_decrypt_failed`), never passed on. An instance's error detail that is sealed to the request (base64 in `{"detail": ...}`) is opened and returned (`upstream_error`); other error answers are passed on as the API sent them.
+
+**What E2E v1 does not protect.** The request blob does not bind the path or the instance, the instance keeps no replay cache (the API's single-use nonce is the only replay check, so the API could make an instance run a request twice; the answer is still sealed to that request's one-time key), the HTTP status is not authenticated, and stream chunks carry no sequence number, so a chunk dropped or reordered in the middle of a stream is not detected (the buffered mode avoids streams). A later protocol version closes these.
 
 ## Instance affinity
 
