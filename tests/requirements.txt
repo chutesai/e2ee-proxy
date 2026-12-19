@@ -1,4 +1,5 @@
-# Test dependencies (tests/crypto, tests/listener; kyber-py for tests/crypto/make_vectors.py).
+# Test dependencies (tests/crypto, tests/listener, tests/proxy; kyber-py for
+# tests/crypto/make_vectors.py).
 pytest==9.2.0
 kyber-py==1.2.0
 cryptography==51.0.1

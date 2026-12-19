@@ -161,6 +161,10 @@ docker cp <container>:/data/tls/ca.pem ./e2ee-proxy-ca.pem
 | `TLS_LOCAL_CA` | `true`: HTTPS with a per-install local CA in `$E2EE_DATA_DIR/tls` | `false` |
 | `E2EE_DATA_DIR` | Directory for the local CA | `/data` |
 | `ALLOW_NON_CONFIDENTIAL` | Set to `true` to allow non-TEE models | `false` |
+| `CHUTES_API_BASE` | Instance listing and `/e2e/invoke` | `https://api.chutes.ai` |
+| `CHUTES_MODELS_BASE` | The model list (`/v1/models`) | `https://llm.chutes.ai` |
+
+`CHUTES_API_BASE` and `CHUTES_MODELS_BASE` take `https://host[:port]` with no path; plain `http://` is accepted only for `127.0.0.1` or `[::1]` (a local test server), because your API key travels in these requests. A bad value stops the proxy at start.
 
 ## Building
 
@@ -181,17 +185,18 @@ The image carries no certificate or key. Without Docker: `make -C native` builds
 make -C native test                    # C known-answer tests (make -C native asan: the same under ASan/UBSan)
 pip install -r tests/requirements.txt
 python -m pytest tests/crypto          # libe2ee and lua/e2ee_crypto.lua against pqcrypto and pyca/cryptography
-OPENRESTY_BIN=/usr/local/openresty/bin/openresty python3.13 -m pytest tests/listener
+OPENRESTY_BIN=/usr/local/openresty/bin/openresty python3.13 -m pytest tests/listener tests/proxy
 ```
 
 - **Crypto.** The C tests check ML-KEM-768 against derandomized known answers from an independent FIPS 203 implementation, ChaCha20-Poly1305 and HKDF against the RFC 8439 and RFC 5869 vectors, and the failure paths (changed tag or additional data, key checks, gzip bounds). The Python tests run ML-KEM and the AEAD both ways against `pqcrypto` and `cryptography`, and the v1 envelope both ways between the Lua module and a reference of the instance side. `tests/crypto/make_vectors.py` regenerates the fixed vectors.
 - **Listener.** The listener tests start `entrypoint.sh` with a local OpenResty and check the listener modes, the Host allowlist, CORS, that the TLS key is read only at start, and that the local CA's certificate passes Python 3.13's strict verification.
+- **Proxy.** `tests/proxy` runs the proxy against `tests/stub/stub_chutes.py`, a local stand-in for the Chutes API and its E2E v1 instances: requests and streams end to end, the model list passthrough, model and chute-UUID resolution, instance affinity, and logs.
 
 ## Confidential Compute Requirement
 
 By default, the proxy **rejects requests to models not running in a Trusted Execution Environment (TEE)**. E2EE only guarantees privacy when the GPU instance runs inside confidential compute — otherwise an operator could theoretically dump memory and read decrypted payloads.
 
-Models with `confidential_compute: true` in `/v1/models` (typically suffixed with `-TEE`) are allowed. Non-confidential models return an error:
+Models with `confidential_compute: true` in `/v1/models` (typically suffixed with `-TEE`) are allowed. A chute UUID given as the model is looked up in the same list by its `chute_id` and checked the same way; an unknown UUID is refused. If the model list cannot be fetched and no copy from the last hour is cached, the request fails with `502` and the fetch error. Non-confidential models return an error:
 
 ```
 model 'Qwen/Qwen3-32B' is not running in confidential compute (TEE).
@@ -205,6 +210,10 @@ To bypass this check (e.g. for testing):
 docker run --rm -p 127.0.0.1:8000:8000 -e ALLOW_NON_CONFIDENTIAL=true e2ee-proxy
 ```
 
+## Instance affinity
+
+Requests for a model stay on the instance they used last, so the instance's prefix cache keeps serving them (a long shared prompt prefix is not recomputed). When that instance has used up its listed nonces, the proxy lists the chute again instead of moving. The API lists a random sample of at most five instances, so on a chute with more instances the last one used is sometimes not in the sample; the proxy then takes the most recent of the last three it used that is listed. It moves when none of them is listed, or when the instance is at capacity, gone or failing (`429` for capacity, `404`, `410`, `5xx`), or its key or answer does not work.
+
 ## API Endpoints
 
 The proxy exposes multiple API formats — requests to `/v1/messages` and `/v1/responses` are translated to chat completions before encryption:
@@ -212,7 +221,7 @@ The proxy exposes multiple API formats — requests to `/v1/messages` and `/v1/r
 | Endpoint | Behavior |
 |----------|----------|
 | `GET /health` | Returns `{"status":"ok"}` |
-| `GET /v1/models` | Passthrough to `llm.chutes.ai` (no E2EE) |
+| `GET /v1/models` | Passthrough to `CHUTES_MODELS_BASE` (no E2EE) |
 | `POST /v1/chat/completions` | E2EE encrypted |
 | `POST /v1/messages` | E2EE encrypted (Claude Messages API format, translated to chat completions) |
 | `POST /v1/responses` | E2EE encrypted (OpenAI Responses API format, translated to chat completions) |
