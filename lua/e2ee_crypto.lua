@@ -281,11 +281,12 @@ end
 --- Build an encrypted E2EE v1 request blob.
 -- @param e2e_pubkey_b64  base64 ML-KEM-768 public key of the instance
 -- @param payload_json    JSON object text of the request
--- @return blob, response_sk (raw), or nil, nil, error
+-- @return blob, response_sk (raw); or nil, nil, error, kind ("key": the
+--         instance key is unusable, "body": the request body, else nil)
 function _M.build_e2ee_request(e2e_pubkey_b64, payload_json)
     local e2e_pubkey = type(e2e_pubkey_b64) == "string" and ngx.decode_base64(e2e_pubkey_b64)
     if not e2e_pubkey or #e2e_pubkey ~= MLKEM_PK_SIZE then
-        return nil, nil, "invalid server pubkey"
+        return nil, nil, "invalid server pubkey", "key"
     end
 
     local response_pk, response_sk, err = _M.mlkem_keygen()
@@ -296,7 +297,7 @@ function _M.build_e2ee_request(e2e_pubkey_b64, payload_json)
     local augmented
     augmented, err = with_response_pk(payload_json, ngx.encode_base64(response_pk))
     if not augmented then
-        return nil, nil, err
+        return nil, nil, err, "body"
     end
 
     local compressed
@@ -308,7 +309,7 @@ function _M.build_e2ee_request(e2e_pubkey_b64, payload_json)
     local mlkem_ct, shared_secret
     mlkem_ct, shared_secret, err = _M.mlkem_encapsulate(e2e_pubkey)
     if not mlkem_ct then
-        return nil, nil, err
+        return nil, nil, err, "key"
     end
 
     local key

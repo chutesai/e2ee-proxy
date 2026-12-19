@@ -12,98 +12,19 @@ from __future__ import annotations
 
 import http.client
 import os
-import shutil
 import socket
 import ssl
 import stat
 import subprocess
 import sys
-import time
-from pathlib import Path
 
 import pytest
 
-REPO = Path(__file__).resolve().parents[2]
-OPENRESTY_BIN = os.environ.get("OPENRESTY_BIN") or shutil.which("openresty")
+from harness import OPENRESTY_BIN, REPO, Proxy
 
 if not OPENRESTY_BIN and os.environ.get("CI"):
     raise RuntimeError("OpenResty is not installed (OPENRESTY_BIN)")
 pytestmark = pytest.mark.skipif(not OPENRESTY_BIN, reason="OpenResty is not installed")
-
-
-def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-class Proxy:
-    """One entrypoint.sh run in a scratch prefix that mirrors the image layout."""
-
-    def __init__(self, root: Path, env: dict[str, str]):
-        self.root = root
-        self.port = free_port()
-        nginx = root / "openresty" / "nginx"
-        (nginx / "conf").mkdir(parents=True, exist_ok=True)
-        (nginx / "logs").mkdir(exist_ok=True)
-        shutil.copy(REPO / "conf" / "nginx.conf", nginx / "conf" / "nginx.conf")
-        lua = root / "openresty" / "lua"
-        if not lua.exists():
-            lua.symlink_to(REPO / "lua")
-        self.data = root / "data"
-        self.log_path = root / "proxy.log"
-        self.env = {
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            "OPENRESTY_BIN": OPENRESTY_BIN,
-            "NGINX_PREFIX": str(nginx),
-            "E2EE_DATA_DIR": str(self.data),
-            "PROXY_LISTEN_ADDRESS": "127.0.0.1",
-            "PROXY_PORT": str(self.port),
-            **env,
-        }
-        self.process: subprocess.Popen | None = None
-
-    def start(self, expect_failure: bool = False) -> "Proxy":
-        self.log = open(self.log_path, "ab")
-        self.process = subprocess.Popen(
-            ["bash", str(REPO / "entrypoint.sh")],
-            env=self.env,
-            stdout=self.log,
-            stderr=subprocess.STDOUT,
-        )
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            if self.process.poll() is not None:
-                if expect_failure:
-                    return self
-                raise AssertionError(f"proxy exited early:\n{self.output()}")
-            try:
-                with socket.create_connection(("127.0.0.1", self.port), timeout=0.2):
-                    break
-            except OSError:
-                time.sleep(0.1)
-        else:
-            raise AssertionError(f"proxy did not listen:\n{self.output()}")
-        if expect_failure:
-            raise AssertionError("proxy started although it should have refused")
-        return self
-
-    def stop(self) -> None:
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
-        if getattr(self, "log", None):
-            self.log.close()
-
-    def output(self) -> str:
-        return self.log_path.read_text(errors="replace") if self.log_path.exists() else ""
-
-    def generated(self, name: str) -> str:
-        return (self.root / "openresty" / "nginx" / "conf" / "generated" / name).read_text()
 
 
 @pytest.fixture
@@ -290,7 +211,7 @@ def test_tls_cert_mode_loads_the_key_once_at_start(proxy_factory, tmp_path):
     # The workers never read the key file: with no permission on it left,
     # new handshakes still succeed (the key was loaded by the master at start).
     if os.geteuid() == 0:
-        workers = subprocess.run(["ps", "-o", "user=", "--ppid", str(proxy_master_pid(proxy))],
+        workers = subprocess.run(["ps", "-o", "user=", "--ppid", str(proxy.master_pid())],
                                  capture_output=True, text=True).stdout.split()
         assert workers and "root" not in workers
     key.chmod(0)
@@ -300,11 +221,6 @@ def test_tls_cert_mode_loads_the_key_once_at_start(proxy_factory, tmp_path):
     finally:
         key.chmod(stat.S_IRUSR | stat.S_IWUSR)
     assert "failed to open" not in proxy.output()
-
-
-def proxy_master_pid(proxy: Proxy) -> int:
-    pid_file = proxy.root / "openresty" / "nginx" / "logs" / "nginx.pid"
-    return int(pid_file.read_text().strip())
 
 
 def test_tls_ca_is_appended_to_the_chain(proxy_factory, tmp_path):
