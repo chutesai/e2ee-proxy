@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # =============================================================================
 # e2ee-proxy image, built from this repository and pinned downloads:
 #
@@ -47,17 +47,21 @@ FROM ${OPENRESTY_IMAGE} AS verifier
 
 ARG VERIFIER_PYTHON
 COPY --from=uv /uv /usr/local/bin/uv
+# No bytecode files: they would carry the build's timestamps (reproducibility).
 ENV UV_PYTHON_INSTALL_DIR=/opt/python \
     UV_PYTHON_PREFERENCE=only-managed \
     UV_NO_CACHE=1 \
-    UV_LINK_MODE=copy
+    UV_LINK_MODE=copy \
+    UV_COMPILE_BYTECODE=0 \
+    PYTHONDONTWRITEBYTECODE=1
 COPY verifier/requirements.txt verifier/build-constraints.txt /build/verifier/
 RUN uv python install "${VERIFIER_PYTHON}" \
     && uv venv --python "${VERIFIER_PYTHON}" /opt/chutes-attest \
     && uv pip install --python /opt/chutes-attest/bin/python --require-hashes --no-deps \
         --build-constraint /build/verifier/build-constraints.txt \
         -r /build/verifier/requirements.txt \
-    && /opt/chutes-attest/bin/chutes-attest e2e-verifier --help > /dev/null
+    && /opt/chutes-attest/bin/chutes-attest e2e-verifier --help > /dev/null \
+    && rm -f /opt/python/.lock
 
 # ---------------------------------------------------------------------------
 # Runtime: the base image plus copied files only
@@ -72,12 +76,13 @@ LABEL org.opencontainers.image.title="e2ee-proxy" \
 COPY --from=verifier /opt/python /opt/python
 COPY --from=verifier /opt/chutes-attest /opt/chutes-attest
 COPY --from=build /build/native/libe2ee.so /usr/local/openresty/lib/libe2ee.so
-COPY third_party/lua-resty-http/lib/resty/ /usr/local/openresty/site/lualib/resty/
-COPY third_party/lua-resty-http/LICENSE /usr/share/doc/e2ee-proxy/LICENSE.lua-resty-http
-COPY native/third_party/mlkem-native/LICENSE /usr/share/doc/e2ee-proxy/LICENSE.mlkem-native
-COPY LICENSE /usr/share/doc/e2ee-proxy/LICENSE
-COPY lua/ /usr/local/openresty/lua/
-COPY conf/nginx.conf /usr/local/openresty/nginx/conf/nginx.conf
+# File modes are set here, not taken from the checkout (reproducible builds).
+COPY --chmod=u=rwX,go=rX third_party/lua-resty-http/lib/resty/ /usr/local/openresty/site/lualib/resty/
+COPY --chmod=0644 third_party/lua-resty-http/LICENSE /usr/share/doc/e2ee-proxy/LICENSE.lua-resty-http
+COPY --chmod=0644 native/third_party/mlkem-native/LICENSE /usr/share/doc/e2ee-proxy/LICENSE.mlkem-native
+COPY --chmod=0644 LICENSE /usr/share/doc/e2ee-proxy/LICENSE
+COPY --chmod=u=rwX,go=rX lua/ /usr/local/openresty/lua/
+COPY --chmod=0644 conf/nginx.conf /usr/local/openresty/nginx/conf/nginx.conf
 COPY --chmod=0755 entrypoint.sh /entrypoint.sh
 
 # 8000: plain HTTP (default). 8443: TLS_CERT or TLS_LOCAL_CA.

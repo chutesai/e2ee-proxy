@@ -312,7 +312,8 @@ elif [ -x "$VERIFIER_BIN" ]; then
     if [ "${E2EE_REQUIRE_WORKLOAD_BINDING:-false}" = "true" ]; then
         verifier_args+=(--require-workload-binding)
     fi
-    if [ -d "$VERIFIER_DIR" ] && [ -n "$(ls -A "$VERIFIER_DIR" | grep -vx verifier.sock)" ]; then
+    if [ -d "$VERIFIER_DIR" ] && [ -n "$(find "$VERIFIER_DIR" -mindepth 1 -maxdepth 1 \
+            ! -name verifier.sock -print -quit)" ]; then
         die "$VERIFIER_DIR is not empty; it must hold only the verifier's socket"
     fi
     mkdir -p "$VERIFIER_DIR"
