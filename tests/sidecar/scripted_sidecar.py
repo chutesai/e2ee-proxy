@@ -7,14 +7,16 @@ file, re-read on every verification:
     {"verdicts": {"<chute_id>|<instance_id>": "ok" | "<refusal code>"},
      "keys": {"<chute_id>|<instance_id>": "<the only e2e_pubkey that may pass>"},
      "workloads": {"<chute_id>|<instance_id>": {"chute_id", "config_id", "image_digest"}},
+     "layouts": {"<chute_id>|<instance_id>": "bound" | "unbound"},
      "gpu": {"attested": 1, "of": 8, "mode": "nvle", "one_gpu": true},
      "default": "not_listed",
      "delay": 0,
      "valid_seconds": 900}
 
 A verdict of "ok" passes only for the key in "keys" (when one is given). A pass carries the
-slot's attested workload from "workloads" (none: null, a quote that binds no workload) and the
-"gpu" summary (none: null). Every verification is
+slot's attested workload from "workloads" (none: null, a quote that binds no workload), its
+layout from "layouts" (none: "bound" with a workload, else "unbound") and the "gpu" summary
+(none: null). Every verification is
 appended to --log as one JSON line: chute_id, instance_id, e2e_pubkey, config_id, version and
 whether an Authorization header came with it (never its value).
 
@@ -66,7 +68,8 @@ class ScriptedProfile:
                 verified=True, code="ok", reason="scripted pass", profile=self.name,
                 valid_until=now + dt.timedelta(seconds=script.get("valid_seconds", 900)),
                 verified_at=now, measurement={"name": "scripted", "version": "1.6.0"},
-                gpu_mode="off", layout="bound" if workload else "unbound",
+                gpu_mode="off",
+                layout=script.get("layouts", {}).get(slot, "bound" if workload else "unbound"),
                 gpu=script.get("gpu"), workload=workload)
         if code == "ok":
             code = "key_binding"

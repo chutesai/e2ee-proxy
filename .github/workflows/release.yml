@@ -1,18 +1,21 @@
 name: Release
 
 # Publishes parachutes/e2ee-proxy:<version> to Docker Hub, and :latest when <version> is the
-# highest published version. Runs for a tag v<version> only: pushed, or started by hand on that tag
-# (Actions, "Run workflow", choose the tag). First the whole CI runs on the tagged commit; then the
-# image is built twice without cache, and only when both builds are identical is the first one
-# smoke-tested and pushed with its built digest, which is checked after the push. A version that
-# is already published with another digest is refused.
+# highest published version. Runs for a tag v<version> on a commit of main only: pushed, or started
+# by hand on that tag (Actions, "Run workflow", choose the tag). First the whole CI runs on the
+# tagged commit; then the image is built twice without cache, and only when both builds are
+# identical is the first one smoke-tested and pushed with its built digest, which is checked after
+# the push. A version that is already published with another digest is refused, and so is any
+# registry answer other than the image or "manifest unknown".
 #
 # The release commit must name the version in CHANGELOG.md ("## <version>") and the Dockerfile
 # (ARG VERSION=<version>), and its README must not call the version unpublished.
 #
-# Needs DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (a Docker Hub access token with write access to
-# parachutes/e2ee-proxy) as secrets of the "release" environment (or of the repository). Give the
-# environment required reviewers and limit it to tags v*, so only an approved tag run can read them.
+# Setup the workflow needs (repository settings):
+#   - an environment "release" with required reviewers, whose deployments are limited to tags v*;
+#     the secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (a Docker Hub access token with write
+#     access to parachutes/e2ee-proxy) are secrets of that environment only;
+#   - a tag ruleset for v* that lets only the maintainers create, update or delete such tags.
 
 on:
   push:
@@ -52,6 +55,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Version
         id: version
         env:
@@ -60,6 +64,10 @@ jobs:
           version=${REF#refs/tags/v}
           if [ "$REF" = "$version" ] || ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "not a release tag: '$REF' (v<major>.<minor>.<patch>)"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "the tagged commit $GITHUB_SHA is not on main"
             exit 1
           fi
           if ! grep -qx "ARG VERSION=$version" Dockerfile; then
@@ -130,28 +138,53 @@ jobs:
           printf '%s' "$DOCKERHUB_TOKEN" \
             | skopeo login --username "$DOCKERHUB_USERNAME" --password-stdin docker.io
           trap 'skopeo logout docker.io' EXIT
+          # The digest of a published tag (status 0); status 3 only when the registry answers
+          # "manifest unknown" (no such tag); any other error is status 1.
           digest_of() {
-            local manifest
-            manifest=$(skopeo inspect --raw "docker://$IMAGE:$1" 2>/dev/null) || return 1
-            echo "sha256:$(printf '%s' "$manifest" | sha256sum | cut -d' ' -f1)"
+            if skopeo inspect --raw "docker://$IMAGE:$1" \
+                > "$RUNNER_TEMP/manifest.json" 2> "$RUNNER_TEMP/inspect.err"; then
+              echo "sha256:$(sha256sum < "$RUNNER_TEMP/manifest.json" | cut -d' ' -f1)"
+              return 0
+            fi
+            if grep -qi "manifest unknown" "$RUNNER_TEMP/inspect.err"; then
+              return 3
+            fi
+            cat "$RUNNER_TEMP/inspect.err" >&2
+            return 1
           }
           # A published version is never replaced by other bytes.
-          if existing=$(digest_of "$VERSION"); then
-            if [ "$existing" != "$DIGEST" ]; then
-              echo "$IMAGE:$VERSION is already published as $existing, not the built $DIGEST"
+          status=0
+          existing=$(digest_of "$VERSION") || status=$?
+          case $status in
+            0)
+              if [ "$existing" != "$DIGEST" ]; then
+                echo "$IMAGE:$VERSION is already published as $existing, not the built $DIGEST"
+                exit 1
+              fi
+              ;;
+            3) ;;
+            *)
+              echo "could not read $IMAGE:$VERSION from the registry"
               exit 1
-            fi
-          fi
+              ;;
+          esac
           # latest moves only to the highest published version.
-          highest=$( { skopeo list-tags "docker://$IMAGE" 2>/dev/null | jq -r '.Tags[]?' || true; \
-                       echo "$VERSION"; } | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          if ! skopeo list-tags "docker://$IMAGE" > "$RUNNER_TEMP/tags.json"; then
+            echo "could not list the tags of $IMAGE"
+            exit 1
+          fi
+          highest=$( { jq -r '.Tags[]' "$RUNNER_TEMP/tags.json"; echo "$VERSION"; } \
+                     | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
           tags=("$VERSION")
           if [ "$highest" = "$VERSION" ]; then
             tags+=(latest)
           fi
           for tag in "${tags[@]}"; do
             skopeo copy --preserve-digests "oci-archive:$RUNNER_TEMP/image1.tar" "docker://$IMAGE:$tag"
-            published=$(digest_of "$tag")
+            if ! published=$(digest_of "$tag"); then
+              echo "could not read $IMAGE:$tag back from the registry"
+              exit 1
+            fi
             if [ "$published" != "$DIGEST" ]; then
               echo "$IMAGE:$tag is $published, not the built $DIGEST"
               exit 1

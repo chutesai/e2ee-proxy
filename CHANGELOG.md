@@ -24,7 +24,7 @@
 - `E2EE_PINS`: your own model → chute (→ image digests) map; only the pinned models are served and the API's model list is not used. With image digests, an instance is used only when the verifier's answer names one of them as the image its quote binds. `E2EE_PIN_IMAGE_DIGESTS=true`: the verifier checks the attested image against the digests the API lists.
 - `/health` reports the proxy's version and its posture (verify, unverified or refuse; the verifier's version and settings, the measurement source and file sha256, the pin file), and E2E answers carry `X-E2EE-Key: attested` or `unverified`. The image has an `org.opencontainers.image.version` label.
 - A refusal because this machine's clock is behind NVIDIA's attestation service says so. The log names the GPUs each pass covers (`GPUs attested 1 of 8`).
-- `.github/workflows/release.yml` publishes `parachutes/e2ee-proxy:<version>` (and `:latest` for the highest version) from a tag `v<version>`, after CI passes on the tagged commit and two builds of the image are identical.
+- `.github/workflows/release.yml` publishes `parachutes/e2ee-proxy:<version>` (and `:latest` for the highest version) from a tag `v<version>` on a commit of `main`, after CI passes on the tagged commit and two builds of the image are identical; README "Releasing (maintainers)" lists the setup it needs.
 - `E2EE_RUN_DIR` (default `/run/e2ee-proxy`) for the generated configuration, the pid file and temporary files.
 - A public cryptographic core (`native/libe2ee.c`: vendored mlkem-native for ML-KEM-768, OpenSSL for HKDF, ChaCha20-Poly1305 with additional data and SHA-256), built from this repository; known-answer and interop tests; CI that runs every test suite and builds the image twice to compare it.
 

@@ -188,7 +188,18 @@ The image is built from this repository and pinned downloads, on the official Op
 - [lua-resty-http](https://github.com/ledgetech/lua-resty-http) is vendored in `third_party/`.
 - The attestation verifier, chutes-attest 0.12.0, is installed with its own Python (uv, pinned by digest) from `verifier/requirements.txt`: released wheels only, every one pinned by hash, none built.
 
-The image carries no certificate or key, and its `org.opencontainers.image.version` label and `/health` name its version. `.github/workflows/release.yml` publishes `parachutes/e2ee-proxy:<version>`, and `:latest` for the highest version, from a tag `v<version>`: it runs CI on the tagged commit, builds the image twice, publishes it only when both builds are identical, never replaces a published version with other bytes, and checks that the published digest is the built one. Without Docker: `make -C native` builds `native/libe2ee.so`; point the proxy at it with `E2EE_NATIVE_LIB`.
+The image carries no certificate or key, and its `org.opencontainers.image.version` label and `/health` name its version. Without Docker: `make -C native` builds `native/libe2ee.so`; point the proxy at it with `E2EE_NATIVE_LIB`.
+
+### Releasing (maintainers)
+
+`.github/workflows/release.yml` publishes `parachutes/e2ee-proxy:<version>`, and `:latest` for the highest version, from a tag `v<version>` on a commit of `main`. It runs CI on the tagged commit, builds the image twice, publishes it only when both builds are identical, never replaces a published version with other bytes, stops on any registry error other than "manifest unknown", and checks that the published digest is the built one.
+
+It needs, in the repository's settings:
+
+- an environment `release` with required reviewers, whose deployments are limited to tags `v*`, holding the secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (a Docker Hub access token with write access to `parachutes/e2ee-proxy`); the secrets exist only in that environment;
+- a tag ruleset for `v*` that lets only the maintainers create, update or delete those tags.
+
+To release: on `main`, commit the version in `Dockerfile` (`ARG VERSION`), a `## <version>` heading in `CHANGELOG.md` and the README's note at the top; push the tag `v<version>` on that commit; approve the `release` deployment.
 
 ## Tests
 
@@ -230,7 +241,7 @@ A pass shows that a genuine Intel TDX guest, running a VM image whose measuremen
 |---|---|---|
 | The measurement list (which VM images are accepted) | the API's list (`E2EE_MEASUREMENTS=live`) | `E2EE_MEASUREMENTS=/path` to a list you reviewed; `/health` reports its sha256 |
 | The model name → chute map | the API's model list (`/v1/models`) | `E2EE_PINS`: your own model → chute map ([Pinning models](#pinning-models-e2ee_pins)) |
-| Which chute an instance runs | named by the quote for VM images from 1.6.0; for older VM images, the API's listing alone | `E2EE_REQUIRE_WORKLOAD_BINDING=true`: only instances whose quote names the chute |
+| Which chute an instance runs | named by the quote for VM images from 1.6.0; for older VM images, a pass does not identify the chute (see [Security model](#security-model)) | `E2EE_REQUIRE_WORKLOAD_BINDING=true`: only instances whose quote names the chute |
 | The image an instance runs | not checked; with `E2EE_PIN_IMAGE_DIGESTS=true`, the API's digest list (`/chutes/image_digests`) | image digests in `E2EE_PINS` |
 
 ### Pinning models (`E2EE_PINS`)
@@ -265,6 +276,17 @@ The bundled verifier needs outbound HTTPS to the evidence origin (`CHUTES_EVIDEN
 **Unverified keys.** `E2EE_ALLOW_UNVERIFIED_KEYS=true` turns verification off: the API's listing alone decides which key a request is encrypted to. The proxy warns at start and on every request.
 
 **Models that are not confidential.** Only models with `confidential_compute: true` in `/v1/models` are served. A chute UUID given as the model is looked up in the same list by its `chute_id` and checked the same way; an unknown UUID is refused. If the model list cannot be fetched and no copy from the last hour is cached, the request fails with `502` and the fetch error. `ALLOW_NON_CONFIDENTIAL=true` (deprecated) also serves the models that are not listed as confidential, and chute UUIDs the model list does not name, with unverified keys and a warning per request; the API's model list then decides which models get unverified keys.
+
+## Security model
+
+- **Sealed and verified.** The request body is sealed to the instance's E2E key, and the answer, streamed or whole, to a key made for that one request. The proxy encrypts only to a key the verifier vouches for. The Chutes API, which relays requests and answers, and the network see neither.
+- **What the relay controls under E2E v1:**
+  - which path and which instance a sealed request goes to: the request blob binds neither;
+  - how many times a request runs: instances keep no replay cache, and the API's single-use nonce is the only replay check, so the API can make an instance run a request more than once (each answer is sealed to that request's one-time key);
+  - the HTTP status of an answer: it is not authenticated;
+  - in stream mode (`E2EE_STREAM_MODE=stream`, the default), which sealed chunks inside a choice arrive and in what order, and the size of each chunk, so of each streamed token. With `E2EE_STREAM_MODE=buffered` the answer is sealed as one piece: a dropped or reordered part makes it fail to open, and only its total size shows.
+- **What a pass rests on.** A pass proves that a TDX guest running a VM image on the measurement list holds the key. A pass does not prove which code the chute's image runs. With image digests in `E2EE_PINS`, the instance's quote binds an image you listed; with `E2EE_PIN_IMAGE_DIGESTS=true`, an image the API lists for the chute's version; with neither, the image is not checked.
+- **VM images before 1.6.0.** Their quotes bind no workload, so a pass for such an instance does not identify the chute: the API could present another chute's instance as this chute's. `E2EE_REQUIRE_WORKLOAD_BINDING=true` refuses them, so every instance used has a quote that names the chute.
 
 ## Streams
 

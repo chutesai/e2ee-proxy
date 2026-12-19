@@ -24,9 +24,10 @@
 --                 per request
 --
 -- Image pins (E2EE_PINS with image_digests for the chute): a pass counts only
--- when the answer's workload (what the quote binds) names this chute and one of
--- the pinned digests (codes image_unreported: no attested image, workload_chute:
--- another chute's, image_not_pinned: another image).
+-- when the answer's layout is "bound" and its workload (what the quote binds)
+-- names this chute and one of the pinned digests (codes image_unreported: no
+-- bound image, workload_chute: another chute's, image_not_pinned: another
+-- image).
 --
 -- A pass is logged with the GPUs NVIDIA's verdict covers ("gpu" in the answer:
 -- attested of the measurement row's count).
@@ -283,10 +284,12 @@ function _M.verify(chute_id, inst, api_key)
         local pinned = pins.image_digests(chute_id)
         if verified and pinned then
             -- The answer's workload is what the quote binds; null for a quote that
-            -- binds none (VM images before 1.6.0).
+            -- binds none (VM images before 1.6.0). The layout is checked too, for a
+            -- verifier (E2EE_VERIFIER_SOCKET) that reports a workload with an
+            -- unbound layout.
             local workload = type(doc.workload) == "table" and doc.workload or nil
             local digest = workload and workload.image_digest
-            if type(digest) ~= "string" then
+            if doc.layout ~= "bound" or type(digest) ~= "string" then
                 verified, code = false, "image_unreported"
                 if not unreported_logged then
                     unreported_logged = true

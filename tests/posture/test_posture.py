@@ -164,18 +164,22 @@ WORKLOAD = {"chute_id": CHUTE, "config_id": "c0nf1g00-0000-4000-8000-00000000000
             "image_digest": DIGEST}
 
 
-@pytest.mark.parametrize("workload,ok,code", [
-    (WORKLOAD, True, None),
-    ({**WORKLOAD, "image_digest": OTHER_DIGEST}, False, "image_not_pinned"),
-    ({**WORKLOAD, "chute_id": OTHER_CHUTE}, False, "workload_chute"),
-    (None, False, "image_unreported"),  # a quote that binds no workload
+@pytest.mark.parametrize("workload,layout,ok,code", [
+    (WORKLOAD, None, True, None),
+    ({**WORKLOAD, "image_digest": OTHER_DIGEST}, None, False, "image_not_pinned"),
+    ({**WORKLOAD, "chute_id": OTHER_CHUTE}, None, False, "workload_chute"),
+    (None, None, False, "image_unreported"),  # a quote that binds no workload
+    # A verifier that reports a workload with an unbound layout.
+    (WORKLOAD, "unbound", False, "image_unreported"),
 ])
-def test_pinned_image_digests(stack, tmp_path, workload, ok, code):
+def test_pinned_image_digests(stack, tmp_path, workload, layout, ok, code):
     # The verifier server answers with the attested workload as chutes-attest does.
     pins = pin_file(tmp_path, {MODEL: {"chute_id": CHUTE, "image_digests": [DIGEST]}})
     script = {"verdicts": {f"{CHUTE}|{INSTANCE}": "ok"}}
     if workload:
         script["workloads"] = {f"{CHUTE}|{INSTANCE}": workload}
+    if layout:
+        script["layouts"] = {f"{CHUTE}|{INSTANCE}": layout}
     stub, side, proxy = stack(script=script, env={"E2EE_PINS": str(pins)})
     status, _, body = request(proxy, "/v1/chat/completions", chat())
     if ok:
