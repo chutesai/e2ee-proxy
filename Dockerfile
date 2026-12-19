@@ -1,13 +1,17 @@
 # syntax=docker/dockerfile:1
 # =============================================================================
-# e2ee-proxy image, built from this repository alone:
+# e2ee-proxy image, built from this repository and pinned downloads:
 #
 #   docker build -t e2ee-proxy .
 #
 # The native library (native/) is compiled from source against the OpenSSL
 # that OpenResty bundles, and its known-answer tests run during the build.
-# lua-resty-http is vendored (third_party/); the build needs no download
-# besides the base image.
+# lua-resty-http is vendored (third_party/). The attestation verifier
+# (chutes-attest) is installed with its own Python (uv, which checks the
+# Python download's hash) from verifier/requirements.txt, every package and the
+# build backend (verifier/build-constraints.txt) pinned by hash; it runs beside
+# OpenResty (entrypoint.sh). The bundled Python packages' license texts are in
+# their dist-info directories under /opt/chutes-attest.
 # The image carries no certificate or private key. By default the proxy
 # listens with plain HTTP on port 8000; publish it on the host's loopback
 # only (docker run -p 127.0.0.1:8000:8000 ...). See README "Listener and TLS".
@@ -15,6 +19,11 @@
 
 # OpenResty 1.31.9.1 on Ubuntu 24.04, with OpenSSL 3.5 (multi-arch index digest).
 ARG OPENRESTY_IMAGE=openresty/openresty:1.31.9.1-2-noble@sha256:50ac0e82855819fa3ee1260e036da8e6413a5c4b7e542fa211cbf3737d743102
+# uv 0.13.15 (multi-arch index digest), to install the verifier's Python and packages.
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027
+ARG VERIFIER_PYTHON=3.12.16
+
+FROM ${UV_IMAGE} AS uv
 
 # ---------------------------------------------------------------------------
 # Build: libe2ee.so; its C tests, and the shipped library under the Lua module
@@ -31,14 +40,37 @@ RUN E2EE_NATIVE_LIB=/build/native/libe2ee.so \
     resty -I lua tests/crypto/v1_lua.lua vectors tests/crypto/vectors.json
 
 # ---------------------------------------------------------------------------
+# The attestation verifier: chutes-attest (verifier/requirements.txt, every
+# package pinned by hash) in its own Python under /opt
+# ---------------------------------------------------------------------------
+FROM ${OPENRESTY_IMAGE} AS verifier
+
+ARG VERIFIER_PYTHON
+COPY --from=uv /uv /usr/local/bin/uv
+ENV UV_PYTHON_INSTALL_DIR=/opt/python \
+    UV_PYTHON_PREFERENCE=only-managed \
+    UV_NO_CACHE=1 \
+    UV_LINK_MODE=copy
+COPY verifier/requirements.txt verifier/build-constraints.txt /build/verifier/
+RUN uv python install "${VERIFIER_PYTHON}" \
+    && uv venv --python "${VERIFIER_PYTHON}" /opt/chutes-attest \
+    && uv pip install --python /opt/chutes-attest/bin/python --require-hashes --no-deps \
+        --build-constraint /build/verifier/build-constraints.txt \
+        -r /build/verifier/requirements.txt \
+    && /opt/chutes-attest/bin/chutes-attest e2e-verifier --help > /dev/null
+
+# ---------------------------------------------------------------------------
 # Runtime: the base image plus copied files only
 # ---------------------------------------------------------------------------
 FROM ${OPENRESTY_IMAGE}
 
 LABEL org.opencontainers.image.title="e2ee-proxy" \
       org.opencontainers.image.source="https://github.com/chutesai/e2ee-proxy" \
-      org.opencontainers.image.licenses="MIT AND (Apache-2.0 OR ISC OR MIT) AND BSD-2-Clause"
+      org.opencontainers.image.licenses="MIT AND (Apache-2.0 OR ISC OR MIT) AND BSD-2-Clause AND LicenseRef-PolyForm-Shield-1.0.0" \
+      org.opencontainers.image.description="E2EE local proxy for the Chutes API; bundles chutes-attest (PolyForm Shield 1.0.0) as its attestation verifier"
 
+COPY --from=verifier /opt/python /opt/python
+COPY --from=verifier /opt/chutes-attest /opt/chutes-attest
 COPY --from=build /build/native/libe2ee.so /usr/local/openresty/lib/libe2ee.so
 COPY third_party/lua-resty-http/lib/resty/ /usr/local/openresty/site/lualib/resty/
 COPY third_party/lua-resty-http/LICENSE /usr/share/doc/e2ee-proxy/LICENSE.lua-resty-http

@@ -39,9 +39,10 @@ def stack(tmp_path):
         stub = Stub(tmp_path / f"stub{len(started)}", instances)
         if behaviour:
             stub.behave(**behaviour)
+        # These tests are about transport and routing; tests/verify covers attestation.
         proxy = Proxy(tmp_path / f"proxy{len(started)}",
                       {"CHUTES_API_BASE": stub.base, "CHUTES_MODELS_BASE": stub.base,
-                       **(env or {})}).start()
+                       "E2EE_ALLOW_UNVERIFIED_KEYS": "true", **(env or {})}).start()
         started.extend([proxy, stub])
         return stub, proxy
 
@@ -109,7 +110,8 @@ def test_models_passthrough(stack):
     status, headers, body = get(proxy, "/v1/models?limit=5",
                                 {"x-api-key": KEY, "Origin": "http://localhost:3000"})
     assert status == 200
-    assert [m["id"] for m in json.loads(body)["data"]] == [MODEL, "stub/plain-model"]
+    assert [m["id"] for m in json.loads(body)["data"]] == [MODEL, "stub/other-TEE",
+                                                          "stub/plain-model"]
     # The query string is forwarded, x-api-key becomes Authorization, and the
     # upstream's CORS header is not passed on.
     call = stub.calls("/v1/models")[-1]
@@ -146,7 +148,8 @@ def test_bad_upstream_settings_stop_the_start(tmp_path, value, message):
 def test_ipv6_loopback_upstream(tmp_path):
     stub = Stub(tmp_path / "stub")
     proxy = Proxy(tmp_path / "proxy", {"CHUTES_API_BASE": f"http://[::1]:{stub.port}",
-                                       "CHUTES_MODELS_BASE": stub.base})
+                                       "CHUTES_MODELS_BASE": stub.base,
+                                       "E2EE_ALLOW_UNVERIFIED_KEYS": "true"})
     try:
         proxy.start(expect_failure=False)
     except AssertionError:

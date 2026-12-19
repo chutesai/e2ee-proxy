@@ -2,7 +2,8 @@
 
 It serves the three routes the proxy calls:
 
-    GET  /v1/models                    the model list (one TEE model, one plain model)
+    GET  /v1/models                    the model list (two TEE models, one plain model; all
+                                       three chutes list the same instances)
     GET  /e2e/instances/{chute_id}     a random sample of at most five of the instances
                                        (--instances), their ML-KEM-768 keys and ten nonces
                                        each, bound to the API key, chute and instance
@@ -59,6 +60,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from pqcrypto.kem import ml_kem_768
 
 CHUTE_ID = "6a4c2d8e-1b3f-4c5d-8e9f-0a1b2c3d4e5f"
+OTHER_CHUTE_ID = "7b5d3e9f-2c4a-4d6e-9fa0-1b2c3d4e5f60"
 PLAIN_CHUTE_ID = "11111111-2222-3333-4444-555555555555"
 MODEL = "stub/model-TEE"
 PLAIN_MODEL = "stub/plain-model"
@@ -160,6 +162,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_json(200, {"object": "list", "data": [
                 {"id": MODEL, "object": "model", "chute_id": CHUTE_ID, "confidential_compute": True},
+                {"id": "stub/other-TEE", "object": "model", "chute_id": OTHER_CHUTE_ID,
+                 "confidential_compute": True},
                 {"id": PLAIN_MODEL, "object": "model", "chute_id": PLAIN_CHUTE_ID,
                  "confidential_compute": False},
             ]}, {"Access-Control-Allow-Origin": "*"})
@@ -167,7 +171,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/e2e/instances/"):
             chute_id = self.path.rsplit("/", 1)[1]
             self.record({})
-            if chute_id not in (CHUTE_ID, PLAIN_CHUTE_ID):
+            if chute_id not in (CHUTE_ID, OTHER_CHUTE_ID, PLAIN_CHUTE_ID):
                 self.send_json(404, {"detail": "Chute not found"})
                 return
             ttl = behaviour.get("nonce_expires_in", 60)

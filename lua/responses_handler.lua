@@ -65,7 +65,7 @@ function _M.handle()
                 ngx.print(round_err.message)
                 return
             end
-            return e2ee.send_error(round_err.status, round_err.message)
+            return e2ee.send_error(round_err.status, round_err.message, round_err.type)
         end
 
         -- Translate response back to Responses format
@@ -110,7 +110,7 @@ function _M.handle()
                 ngx.header.content_type = round_err.content_type or "application/json"
                 ngx.print(round_err.message)
             else
-                e2ee.send_error(round_err.status, round_err.message)
+                e2ee.send_error(round_err.status, round_err.message, round_err.type)
             end
         end
     end
