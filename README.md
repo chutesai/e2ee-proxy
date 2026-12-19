@@ -279,7 +279,7 @@ The bundled verifier needs outbound HTTPS to the evidence origin (`CHUTES_EVIDEN
 
 ## Security model
 
-- **Sealed and verified.** The request body is sealed to the instance's E2E key, and the answer, streamed or whole, to a key made for that one request. The proxy encrypts only to a key the verifier vouches for. The Chutes API, which relays requests and answers, and the network see neither.
+- **Sealed and verified.** The request body is sealed to the instance's E2E key, and the answer, streamed or whole, to a key made for that one request. By default (posture `verify` on `/health`) the proxy encrypts only to a key the verifier vouches for; `E2EE_ALLOW_UNVERIFIED_KEYS=true` turns that off for every model, and `ALLOW_NON_CONFIDENTIAL=true` for the models the model list does not mark confidential and the chute UUIDs it does not name. The Chutes API, which relays requests and answers, and the network see neither.
 - **What the relay controls under E2E v1:**
   - which path and which instance a sealed request goes to: the request blob binds neither;
   - how many times a request runs: instances keep no replay cache, and the API's single-use nonce is the only replay check, so the API can make an instance run a request more than once (each answer is sealed to that request's one-time key);

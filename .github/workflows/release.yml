@@ -173,8 +173,15 @@ jobs:
             echo "could not list the tags of $IMAGE"
             exit 1
           fi
-          highest=$( { jq -r '.Tags[]' "$RUNNER_TEMP/tags.json"; echo "$VERSION"; } \
-                     | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          # The answer is parsed on its own, so a malformed one stops the run.
+          if ! jq -e '.Tags | type == "array" and all(.[]; type == "string")' \
+                  "$RUNNER_TEMP/tags.json" > /dev/null; then
+            echo "the tag list of $IMAGE is not a list of tags"
+            exit 1
+          fi
+          jq -r '.Tags[]' "$RUNNER_TEMP/tags.json" > "$RUNNER_TEMP/tags.txt"
+          echo "$VERSION" >> "$RUNNER_TEMP/tags.txt"
+          highest=$(grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' "$RUNNER_TEMP/tags.txt" | sort -V | tail -1)
           tags=("$VERSION")
           if [ "$highest" = "$VERSION" ]; then
             tags+=(latest)
