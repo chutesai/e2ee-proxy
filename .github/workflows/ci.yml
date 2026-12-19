@@ -1,0 +1,140 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  OPENRESTY_VERSION: 1.31.9.1-1~noble1
+  OPENRESTY_OPENSSL_VERSION: 3.5.9-1~noble1
+  UV_VERSION: 0.13.15
+  VERIFIER_PYTHON: 3.12.16
+
+jobs:
+  native:
+    name: Native library (KATs, ASan/UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev zlib1g-dev
+      - run: make -C native test
+      - run: make -C native asan
+
+  tests:
+    name: Lua and Python tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CI: "1"
+      OPENRESTY_BIN: /usr/local/openresty/bin/openresty
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: OpenResty (the image's version)
+        run: |
+          curl -fsSL https://openresty.org/package/pubkey.gpg \
+            | sudo gpg --dearmor -o /usr/share/keyrings/openresty.gpg
+          echo "deb [signed-by=/usr/share/keyrings/openresty.gpg] http://openresty.org/package/ubuntu noble main" \
+            | sudo tee /etc/apt/sources.list.d/openresty.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev zlib1g-dev \
+            "openresty=${OPENRESTY_VERSION}" "openresty-resty=${OPENRESTY_VERSION}" \
+            "openresty-openssl3=${OPENRESTY_OPENSSL_VERSION}"
+          /usr/local/openresty/bin/openresty -V
+      - run: make -C native
+      - name: Test dependencies
+        run: |
+          python3.13 -m venv .venv-tests
+          .venv-tests/bin/pip install -r tests/requirements.txt
+          # The verifier: the image's Python and the same hash-locked packages.
+          UV_PYTHON_PREFERENCE=only-managed uv venv -p "${VERIFIER_PYTHON}" .venv-verifier
+          uv pip install -p .venv-verifier/bin/python --require-hashes --no-deps \
+            --build-constraint verifier/build-constraints.txt -r verifier/requirements.txt
+      - name: Test vectors are current
+        run: |
+          .venv-tests/bin/python tests/crypto/make_vectors.py
+          git diff --exit-code tests/crypto/vectors.json native/tests/vectors.h
+      - name: pytest (no skips allowed)
+        run: |
+          SIDECAR_PYTHON="$PWD/.venv-verifier/bin/python" \
+            .venv-tests/bin/python -m pytest -q -p no:cacheprovider -rs tests 2>&1 | tee pytest.log
+          if grep -E "^SKIPPED|[0-9]+ skipped" pytest.log; then
+            echo "skipped tests are not allowed in CI"
+            exit 1
+          fi
+      - name: Listener tests as root (the image's privilege model)
+        run: |
+          sudo env CI=1 OPENRESTY_BIN="$OPENRESTY_BIN" PATH="$PATH" \
+            "$PWD/.venv-tests/bin/python" -m pytest -q -p no:cacheprovider tests/listener
+      - name: JSON round trip under resty
+        run: |
+          E2EE_NATIVE_LIB="$PWD/native/libe2ee.so" /usr/local/openresty/bin/resty \
+            -I third_party/lua-resty-http/lib tests/test_json_array_roundtrip.lua
+
+  image:
+    name: Image (built twice, compared, smoke-tested)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # No provenance or SBOM attestations: they carry build IDs and times.
+      BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+      - name: Build twice without cache
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          for i in 1 2; do
+            docker buildx build --no-cache --platform linux/amd64 --provenance=false --sbom=false \
+              --build-arg SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" \
+              --output "type=oci,dest=$RUNNER_TEMP/image$i.tar,rewrite-timestamp=true" .
+          done
+      - name: Compare
+        working-directory: ${{ runner.temp }}
+        run: |
+          for i in 1 2; do
+            mkdir -p "oci$i" && tar -xf "image$i.tar" -C "oci$i"
+            jq -e '(.manifests | length) == 1
+                   and .manifests[0].mediaType == "application/vnd.oci.image.manifest.v1+json"' \
+              "oci$i/index.json" > /dev/null
+            manifest=$(jq -r '.manifests[0].digest' "oci$i/index.json")
+            echo "build $i: $manifest"
+            jq -r '.config.digest, .layers[].digest' "oci$i/blobs/sha256/${manifest#sha256:}" > "parts$i.txt"
+            echo "$manifest" > "manifest$i.txt"
+          done
+          if ! cmp -s manifest1.txt manifest2.txt; then
+            echo "The two builds differ (config, then layers):"
+            diff parts1.txt parts2.txt || true
+            exit 1
+          fi
+          echo "Reproducible: $(cat manifest1.txt)"
+      - name: Smoke test
+        run: |
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false --load -t e2ee-proxy:ci .
+          bash tests/image/smoke.sh e2ee-proxy:ci
