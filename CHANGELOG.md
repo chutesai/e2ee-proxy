@@ -30,6 +30,10 @@
 - Streams send usage as the client asked: per-chunk usage only with `stream_options.include_usage` and `continuous_usage_stats`, the final usage chunk only with `include_usage`.
 - `/v1/messages` errors have the Messages API's shape.
 
+### Fixed
+
+- **`/v1/messages` and `/v1/responses` translation.** Each streamed content block or output item gets its own index (parallel tool calls no longer share one). Tool arguments are the instance's JSON text, unchanged; a tool call cut off, or with arguments that are not exactly a JSON object, is an error (`502`, or an `error` event), never an empty or rewritten input. `max_tokens` is kept with tool calls, `content_filter` is `refusal` / `incomplete`, and `/v1/responses` ends a cut answer with `response.incomplete`. A stream with no finish reason, an unknown or `abort` finish reason, or an instance error ends with an `error` event. `tool_choice` `none`, `any` and `disable_parallel_tool_use`, short-form Responses input items, image parts (also in `/v1/messages` tool results), `text.format` and `reasoning.effort` are mapped; what cannot be mapped (including `previous_response_id`) is a `400`. JSON `null` values no longer raise errors, and the translators run in linear time.
+
 ### Deprecated
 
 - `TLS_SELF_SIGNED=true` selects `TLS_LOCAL_CA=true`; `TLS_DOMAIN` is added to `PROXY_HOSTNAMES`. Both will be removed.
