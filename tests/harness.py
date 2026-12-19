@@ -166,6 +166,7 @@ class Proxy:
             "OPENRESTY_BIN": OPENRESTY_BIN or "openresty",
             "NGINX_PREFIX": str(nginx),
             "E2EE_DATA_DIR": str(self.data),
+            "E2EE_RUN_DIR": str(root / "run-proxy"),
             "E2EE_NATIVE_LIB": native_lib,
             "PROXY_LISTEN_ADDRESS": "127.0.0.1",
             "PROXY_PORT": str(self.port),
@@ -219,4 +220,4 @@ class Proxy:
         return (self.root / "openresty" / "nginx" / "conf" / "generated" / name).read_text()
 
     def master_pid(self) -> int:
-        return int((self.root / "openresty" / "nginx" / "logs" / "nginx.pid").read_text().strip())
+        return int((self.root / "run-proxy" / "nginx.pid").read_text().strip())

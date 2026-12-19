@@ -19,14 +19,30 @@
 # Certificate and key files are read once by the master process at start
 # (static ssl_certificate directives), never by the workers.
 #
+# Everything written at run time goes under E2EE_RUN_DIR (default
+# /run/e2ee-proxy: the generated configuration, the pid file and OpenResty's
+# temporary files; in the image conf/generated links there), the verifier's
+# socket under E2EE_VERIFIER_DIR (/run/e2ee-verifier) and the local CA under
+# E2EE_DATA_DIR (/data), so the root filesystem can be read-only.
+#
+# Processes, when started as root (the image): OpenResty's master stays root
+# (it reads the TLS key), its workers run as nobody in the group e2ee-socket,
+# and the attestation verifier runs as its own user e2ee-verifier (group
+# e2ee-socket, which shares the socket with the workers). Both run with
+# no_new_privs.
+#
 # For running outside the image: OPENRESTY_BIN and NGINX_PREFIX point at
 # another OpenResty installation.
 #
 set -euo pipefail
 
+# Set below and reported on /health: never taken from the environment.
+unset E2EE_VERIFIER_KIND E2EE_MEASUREMENTS_SHA256
+
 OPENRESTY_BIN=${OPENRESTY_BIN:-/usr/local/openresty/bin/openresty}
 NGINX_PREFIX=${NGINX_PREFIX:-/usr/local/openresty/nginx}
 GEN_DIR="$NGINX_PREFIX/conf/generated"
+RUN_DIR=${E2EE_RUN_DIR:-/run/e2ee-proxy}
 DATA_DIR=${E2EE_DATA_DIR:-/data}
 LISTEN_ADDRESS=${PROXY_LISTEN_ADDRESS:-0.0.0.0}
 
@@ -100,7 +116,12 @@ else
     MODE=http
 fi
 
-mkdir -p "$GEN_DIR"
+# conf/generated may be a link into RUN_DIR (the image): create its target.
+# RUN_DIR goes into the nginx configuration; it is checked here, where die
+# stops the start (inside a command substitution it would not).
+[[ "$RUN_DIR" != *[\"\;\$\\]* && "$RUN_DIR" != *$'\n'* ]] \
+    || die "unsupported character in E2EE_RUN_DIR: $RUN_DIR"
+mkdir -p "$RUN_DIR" "$(readlink -m "$GEN_DIR")"
 umask 022
 
 conf_path() {
@@ -275,6 +296,30 @@ esac
 } > "$GEN_DIR/hostnames"
 log "accepted Host names: $(tr '\n' ' ' < "$GEN_DIR/hostnames")"
 
+# --- Users, pid file and temporary files ---------------------------------------------
+
+# no_new_privs for OpenResty and the verifier (setpriv is in the image).
+NO_NEW_PRIVS=()
+if command -v setpriv > /dev/null; then
+    NO_NEW_PRIVS=(setpriv --no-new-privs)
+fi
+
+SEPARATE_VERIFIER=false
+{
+    echo "pid $(conf_path "$RUN_DIR/nginx.pid");"
+    if [ "$(id -u)" = 0 ]; then
+        if getent passwd e2ee-verifier > /dev/null && getent group e2ee-socket > /dev/null; then
+            SEPARATE_VERIFIER=true
+            echo "user nobody e2ee-socket;"
+        else
+            log "WARNING: no e2ee-verifier user or e2ee-socket group: the verifier runs as the workers' user (nobody)"
+        fi
+    fi
+} > "$GEN_DIR/main.conf"
+for kind in client_body proxy fastcgi uwsgi scgi; do
+    echo "${kind}_temp_path $(conf_path "$RUN_DIR/${kind}_temp");"
+done > "$GEN_DIR/temp.conf"
+
 # --- Attestation verifier (chutes-attest e2e-verifier) ------------------------------
 #
 # The proxy encrypts only to E2E keys the verifier vouches for. The image bundles
@@ -290,7 +335,8 @@ case "${E2EE_STREAM_MODE:-stream}" in
     *) die "E2EE_STREAM_MODE must be stream or buffered" ;;
 esac
 
-for switch in E2EE_ALLOW_UNVERIFIED_KEYS E2EE_REQUIRE_WORKLOAD_BINDING ALLOW_NON_CONFIDENTIAL; do
+for switch in E2EE_ALLOW_UNVERIFIED_KEYS E2EE_REQUIRE_WORKLOAD_BINDING E2EE_PIN_IMAGE_DIGESTS \
+        ALLOW_NON_CONFIDENTIAL; do
     case "${!switch:-false}" in
         true|false) ;;
         *) die "$switch must be true or false" ;;
@@ -299,18 +345,42 @@ done
 if [ "${ALLOW_NON_CONFIDENTIAL:-false}" = "true" ]; then
     log "ALLOW_NON_CONFIDENTIAL is deprecated and will be removed: it now means unverified E2E keys for models that are not listed as confidential."
 fi
+if [ -n "${E2EE_PINS:-}" ]; then
+    [ -r "$E2EE_PINS" ] || die "E2EE_PINS $E2EE_PINS is not readable"
+    log "model pins: $E2EE_PINS (only the pinned models are served; image digests need a verifier that reports the attested image)"
+fi
 
 if [ "${E2EE_ALLOW_UNVERIFIED_KEYS:-false}" = "true" ]; then
     log "WARNING: E2EE_ALLOW_UNVERIFIED_KEYS=true: E2E keys are used WITHOUT attestation."
 elif [ -n "${E2EE_VERIFIER_SOCKET:-}" ]; then
     log "attestation verifier: $E2EE_VERIFIER_SOCKET"
+    export E2EE_VERIFIER_KIND=configured
 elif [ -x "$VERIFIER_BIN" ]; then
+    measurements=${E2EE_MEASUREMENTS:-live}
     verifier_args=(e2e-verifier --socket "$VERIFIER_DIR/verifier.sock"
         --evidence-base "${CHUTES_EVIDENCE_BASE:-${CHUTES_API_BASE:-https://api.chutes.ai}}"
-        --measurements "${E2EE_MEASUREMENTS:-live}"
+        --measurements "$measurements"
         --gpu "${E2EE_GPU_ATTESTATION:-nras}")
     if [ "${E2EE_REQUIRE_WORKLOAD_BINDING:-false}" = "true" ]; then
         verifier_args+=(--require-workload-binding)
+    fi
+    if [ "${E2EE_PIN_IMAGE_DIGESTS:-false}" = "true" ]; then
+        verifier_args+=(--pin-image-digests)
+    fi
+    # The verifier's user and group, and how to start a command as them.
+    if [ "$SEPARATE_VERIFIER" = true ]; then
+        as_verifier=(setpriv --reuid=e2ee-verifier --regid=e2ee-socket --clear-groups --no-new-privs --)
+    elif [ "$(id -u)" = 0 ]; then
+        as_verifier=(setpriv --reuid=nobody --regid=nogroup --clear-groups --no-new-privs --)
+    else
+        as_verifier=("${NO_NEW_PRIVS[@]}")
+    fi
+    if [ "$measurements" != "live" ]; then
+        "${as_verifier[@]}" test -r "$measurements" \
+            || die "E2EE_MEASUREMENTS $measurements is not readable by the verifier's user"
+        E2EE_MEASUREMENTS_SHA256=$(sha256sum < "$measurements" | cut -d' ' -f1)
+        export E2EE_MEASUREMENTS_SHA256
+        log "measurement list: $measurements (sha256 $E2EE_MEASUREMENTS_SHA256)"
     fi
     if [ -d "$VERIFIER_DIR" ] && [ -n "$(find "$VERIFIER_DIR" -mindepth 1 -maxdepth 1 \
             ! -name verifier.sock -print -quit)" ]; then
@@ -319,18 +389,21 @@ elif [ -x "$VERIFIER_BIN" ]; then
     mkdir -p "$VERIFIER_DIR"
     # A socket left by an earlier run must not be taken for the new one.
     rm -f "$VERIFIER_DIR/verifier.sock"
-    if [ "$(id -u)" = 0 ]; then
-        # The verifier runs as the OpenResty workers' user; its socket is shared
-        # with them only (0750 directory, 0660 socket).
+    # The verifier runs as its own user; the group e2ee-socket shares its socket
+    # with the OpenResty workers only (0750 directory, 0660 socket). Without
+    # that user (outside the image) it runs as the workers' user, nobody. Its
+    # HOME is a directory that does not exist and Python's user site is off,
+    # so nothing another user can write is loaded.
+    if [ "$SEPARATE_VERIFIER" = true ]; then
+        chown e2ee-verifier:e2ee-socket "$VERIFIER_DIR"
+    elif [ "$(id -u)" = 0 ]; then
         chown nobody:nogroup "$VERIFIER_DIR"
-        chmod 0750 "$VERIFIER_DIR"
-        env HOME=/tmp setpriv --reuid=nobody --regid=nogroup --clear-groups -- \
-            "$VERIFIER_BIN" "${verifier_args[@]}" &
-    else
-        chmod 0750 "$VERIFIER_DIR"
-        env HOME=/tmp "$VERIFIER_BIN" "${verifier_args[@]}" &
     fi
+    chmod 0750 "$VERIFIER_DIR"
+    env HOME=/nonexistent PYTHONNOUSERSITE=1 "${as_verifier[@]}" \
+        "$VERIFIER_BIN" "${verifier_args[@]}" &
     SIDECAR_PID=$!
+    export E2EE_VERIFIER_KIND=bundled
     trap 'kill -TERM "$SIDECAR_PID" 2>/dev/null; exit 143' TERM INT QUIT
     for _ in $(seq 300); do
         [ -S "$VERIFIER_DIR/verifier.sock" ] && break
@@ -363,11 +436,11 @@ done < /etc/resolv.conf
 echo "resolver $resolvers valid=60s ipv6=off;" > "$GEN_DIR/resolver.conf"
 
 if [ -z "$SIDECAR_PID" ]; then
-    exec "$OPENRESTY_BIN" -p "$NGINX_PREFIX/" -c conf/nginx.conf -g "daemon off;"
+    exec "${NO_NEW_PRIVS[@]}" "$OPENRESTY_BIN" -p "$NGINX_PREFIX/" -c conf/nginx.conf -g "daemon off;"
 fi
 
 # Two processes: when either ends, stop the other and exit with its status.
-"$OPENRESTY_BIN" -p "$NGINX_PREFIX/" -c conf/nginx.conf -g "daemon off;" &
+"${NO_NEW_PRIVS[@]}" "$OPENRESTY_BIN" -p "$NGINX_PREFIX/" -c conf/nginx.conf -g "daemon off;" &
 NGINX_PID=$!
 stop_all() {
     kill -QUIT "$NGINX_PID" 2>/dev/null || true
