@@ -14,6 +14,8 @@ local config = require("e2ee_config")
 local verifier = require("e2ee_verifier")
 local stream = require("e2ee_stream")
 local json = require("e2ee_json")
+local text = require("e2ee_text")
+local upstream = require("e2ee_http")
 local cjson = require("cjson.safe")
 local http = require("resty.http")
 
@@ -56,29 +58,41 @@ function _M.get_api_key()
     return key
 end
 
---- Send error response (OpenAI shape)
-function _M.send_error(status, message, error_type)
+--- Send error response (OpenAI shape). upstream_status: the relay's status, for
+-- an upstream_error.
+function _M.send_error(status, message, error_type, upstream_status)
     ngx.status = status
     ngx.header.content_type = "application/json"
     ngx.say(cjson.encode({
         error = {
             message = message,
             type = error_type or "proxy_error",
+            status = upstream_status,
         }
     }))
     return ngx.exit(status)
 end
 
 local MAX_ERROR_MESSAGE = 4096
+-- The most read of the relay's error answers, of a non-streaming answer, and of
+-- the model list.
+local MAX_ERROR_BODY = 65536
+local MAX_ANSWER_BYTES = 64 * 1024 * 1024
+local MAX_MODEL_LIST_BYTES = 16 * 1024 * 1024
 
---- A non-200 answer from the relay. Only an error status (4xx, 5xx) is passed
--- on; any other status is a 502, so the relay's text never reaches the client
--- as a success. An instance's error detail may be sealed to the request's
--- response key (base64 in {"detail": ...}): it is opened when it authenticates
--- under that key and is an error document; anything else stays the relay's text.
-local function upstream_error(status, body, content_type, response_sk)
+-- The paths the proxy forwards in X-E2E-Path: letters, digits and / _ . - only.
+local MAX_PATH = 256
+
+--- A non-200 answer from the relay, as the proxy's own JSON error: the relay's
+-- bytes are never passed on as they are. An error status (4xx, 5xx) is kept;
+-- any other status is a 502, so the relay's text never reaches the client as a
+-- success. An instance's error detail may be sealed to the request's response
+-- key (base64 in {"detail": ...}): it is opened when it authenticates under that
+-- key and is an error document; otherwise the message is the relay's text
+-- (valid UTF-8, at most MAX_ERROR_MESSAGE bytes).
+local function upstream_error(status, body, response_sk)
     if status < 400 then
-        return {status = 502, type = "upstream_error",
+        return {status = 502, type = "upstream_error", upstream_status = status,
                 message = "unexpected upstream status " .. status}
     end
     local doc = cjson.decode(body or "")
@@ -98,13 +112,24 @@ local function upstream_error(status, body, content_type, response_sk)
                 if type(message) ~= "string" then
                     message = cjson.encode(message) or "?"
                 end
-                return {status = status, type = "upstream_error",
-                        message = ("upstream status " .. status .. "; sealed detail: "
-                                   .. message):sub(1, MAX_ERROR_MESSAGE)}
+                return {status = status, type = "upstream_error", upstream_status = status,
+                        message = text.utf8("upstream status " .. status .. "; sealed detail: "
+                                            .. message, MAX_ERROR_MESSAGE)}
             end
         end
     end
-    return {status = status, message = body or "", raw = true, content_type = content_type}
+    local message = text.utf8(body or "", MAX_ERROR_MESSAGE)
+    if message == "" then
+        message = "upstream status " .. status
+    end
+    return {status = status, type = "upstream_error", upstream_status = status, message = message}
+end
+
+--- The start of a relay's error answer (at most MAX_ERROR_BODY bytes).
+-- @return the text, and whether the connection may be reused
+local function read_error_body(res)
+    local body, complete = upstream.read_body(res, MAX_ERROR_BODY, true)
+    return body or "", body ~= nil and complete
 end
 
 --- E2EE round-trip: encrypt request, send, decrypt response
@@ -262,18 +287,17 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, s
 
         -- Retry on 403 nonce errors (the same instance, listed again)
         if res.status == 403 and attempt < MAX_ATTEMPTS then
-            local err_body = res:read_body()
+            local err_body, reusable = read_error_body(res)
             ngx.log(ngx.WARN, "403 on attempt ", attempt,
                     ": instance=", instance.instance_id,
                     " chute=", chute_id)
-            if err_body and err_body:find("nonce") then
+            if err_body:find("nonce", 1, true) then
                 ngx.log(ngx.WARN, "nonce rejected, retrying with fresh nonce")
                 httpc:close()
                 relist = true
             else
-                -- Non-nonce 403, passthrough
-                httpc:set_keepalive()
-                return nil, {status = 403, message = err_body or "", raw = true}
+                if reusable then httpc:set_keepalive() else httpc:close() end
+                return nil, upstream_error(403, err_body, response_sk)
             end
         else
             break
@@ -281,24 +305,34 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, s
         ::continue::
     end
 
-    -- Non-200: passthrough error. An instance that is at capacity, gone or
+    -- Non-200: the proxy's own error. An instance that is at capacity, gone or
     -- failing is left: the next request moves to another one. (A 429 for the
     -- account's own limits keeps the instance.)
     if res.status ~= 200 then
-        local err_body = res:read_body() or ""
+        local err_body, reusable = read_error_body(res)
         local status = res.status
         if status == 404 or status == 410 or status >= 500
                 or (status == 429 and err_body:find("capacity", 1, true)) then
             discovery.release_instance(chute_id, instance.instance_id)
         end
-        httpc:set_keepalive()
-        return nil, upstream_error(status, err_body, res.headers["Content-Type"], response_sk)
+        if reusable then httpc:set_keepalive() else httpc:close() end
+        return nil, upstream_error(status, err_body, response_sk)
     end
 
     if not is_streaming then
         -- Non-streaming: read full body, decrypt, return
-        local response_blob = res:read_body()
-        if not response_blob or #response_blob == 0 then
+        local response_blob, read_err, too_large = upstream.read_body(res, MAX_ANSWER_BYTES)
+        if not response_blob then
+            httpc:close()
+            if too_large then
+                discovery.release_instance(chute_id, instance.instance_id)
+                return nil, {status = 502, type = "upstream_error",
+                             message = "the answer is larger than " .. MAX_ANSWER_BYTES .. " bytes"}
+            end
+            return nil, {status = 502, type = "upstream_error",
+                         message = "reading the answer failed: " .. (read_err or "unknown")}
+        end
+        if #response_blob == 0 then
             httpc:set_keepalive()
             return nil, {status = 502, message = "empty response from upstream"}
         end
@@ -327,6 +361,7 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, s
         local reader = stream.new(response_sk, {
             include_usage = stream_opts.include_usage,
             continuous_usage = stream_opts.continuous_usage,
+            choices = stream_opts.choices,
             on_event = stream_opts.on_event,
             on_end = function(problem)
                 failed = problem ~= nil
@@ -388,7 +423,8 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, s
     end
 end
 
---- GET /v1/models: the model list from CHUTES_MODELS_BASE, passed through (no E2EE).
+--- GET /v1/models: the model list from CHUTES_MODELS_BASE (no E2EE). A 200
+-- answer is passed on as JSON; any other is the proxy's own error.
 function _M.handle_models()
     local headers = ngx.req.get_headers()
     local auth = headers["Authorization"]
@@ -396,24 +432,44 @@ function _M.handle_models()
         auth = "Bearer " .. headers["x-api-key"]
     end
     local args = ngx.var.args
-    local httpc = http.new()
-    httpc:set_timeout(15000)
-    local res, err = httpc:request_uri(config.models_base() .. "/v1/models"
-                                       .. (args and ("?" .. args) or ""), {
-        method = "GET",
-        headers = { ["Authorization"] = type(auth) == "string" and auth or nil },
-        ssl_verify = true,
-    })
+    local res, err = upstream.get(config.models_base() .. "/v1/models"
+                                  .. (args and ("?" .. args) or ""),
+                                  { ["Authorization"] = type(auth) == "string" and auth or nil },
+                                  15000, MAX_MODEL_LIST_BYTES)
     if not res then
         return _M.send_error(502, "model list request failed: " .. (err or "unknown"))
     end
-    ngx.status = res.status
-    ngx.header.content_type = res.headers["Content-Type"] or "application/json"
-    ngx.print(res.body or "")
+    if res.status ~= 200 then
+        local failed = upstream_error(res.status, res.body)
+        return _M.send_error(failed.status, failed.message, failed.type, failed.upstream_status)
+    end
+    ngx.header.content_type = "application/json"
+    ngx.print(res.body)
+end
+
+--- The client's request: a JSON object with a string model.
+-- @return the decoded body; or nil and the error message
+function _M.check_payload(payload)
+    if type(payload) ~= "table" then
+        return nil, "the request body must be a JSON object"
+    end
+    if payload.model == nil then
+        return nil, "missing 'model' field"
+    end
+    if type(payload.model) ~= "string" or payload.model == "" then
+        return nil, "'model' must be a non-empty string"
+    end
+    return payload
 end
 
 --- Main handler for /v1/chat/completions (and other /v1/* paths)
 function _M.handle()
+    -- The path goes to the relay in a header: only the characters API paths use.
+    local original_path = ngx.var.uri
+    if #original_path > MAX_PATH or original_path:find("[^A-Za-z0-9/_%.%-]") then
+        return _M.send_error(400, "unsupported characters in the request path")
+    end
+
     -- Read request body
     ngx.req.read_body()
     local body = ngx.req.get_body_data()
@@ -432,20 +488,20 @@ function _M.handle()
         return _M.send_error(400, "missing request body")
     end
 
-    local payload = cjson.decode(body)
-    if not payload then
+    local payload, err = cjson.decode(body)
+    if payload == nil then
         return _M.send_error(400, "invalid JSON body")
     end
-
-    local model = payload.model
-    if not model then
-        return _M.send_error(400, "missing 'model' field")
+    payload, err = _M.check_payload(payload)
+    if not payload then
+        return _M.send_error(400, err)
     end
+    local model = payload.model
 
     local is_streaming = (payload.stream == true)
-    local original_path = ngx.var.uri
 
-    local api_key, err = _M.get_api_key()
+    local api_key
+    api_key, err = _M.get_api_key()
     if not api_key then
         return _M.send_error(401, err)
     end
@@ -453,13 +509,8 @@ function _M.handle()
     if not is_streaming then
         local decrypted, round_err = _M.e2ee_round_trip(api_key, model, body, false, original_path)
         if not decrypted then
-            if round_err.raw then
-                ngx.status = round_err.status
-                ngx.header.content_type = round_err.content_type or "application/json"
-                ngx.print(round_err.message)
-                return
-            end
-            return _M.send_error(round_err.status, round_err.message, round_err.type)
+            return _M.send_error(round_err.status, round_err.message, round_err.type,
+                                 round_err.upstream_status)
         end
         ngx.header.content_type = "application/json"
         ngx.print(decrypted)
@@ -490,13 +541,8 @@ function _M.handle()
         })
 
         if round_err then
-            if round_err.raw then
-                ngx.status = round_err.status
-                ngx.header.content_type = round_err.content_type or "application/json"
-                ngx.print(round_err.message)
-            else
-                _M.send_error(round_err.status, round_err.message, round_err.type)
-            end
+            _M.send_error(round_err.status, round_err.message, round_err.type,
+                          round_err.upstream_status)
         end
     end
 end

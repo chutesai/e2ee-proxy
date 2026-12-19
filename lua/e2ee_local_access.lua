@@ -91,8 +91,10 @@ function _M.check()
     end
 end
 
---- Header filter: drop every upstream CORS header; add ours for an allowed origin.
+--- Header filter: no content sniffing; drop every upstream CORS header; add ours
+-- for an allowed origin.
 function _M.header_filter()
+    ngx.header["X-Content-Type-Options"] = "nosniff"
     for _, name in ipairs({
         "Access-Control-Allow-Origin", "Access-Control-Allow-Methods",
         "Access-Control-Allow-Headers", "Access-Control-Allow-Credentials",

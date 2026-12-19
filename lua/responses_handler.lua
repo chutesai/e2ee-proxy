@@ -31,17 +31,18 @@ function _M.handle()
         return e2ee.send_error(400, "missing request body")
     end
 
-    local resp_body = cjson.decode(body)
-    if not resp_body then
+    local resp_body, err = cjson.decode(body)
+    if resp_body == nil then
         return e2ee.send_error(400, "invalid JSON body")
     end
-
-    local model = resp_body.model
-    if not model then
-        return e2ee.send_error(400, "missing 'model' field")
+    resp_body, err = e2ee.check_payload(resp_body)
+    if not resp_body then
+        return e2ee.send_error(400, err)
     end
+    local model = resp_body.model
 
-    local api_key, err = e2ee.get_api_key()
+    local api_key
+    api_key, err = e2ee.get_api_key()
     if not api_key then
         return e2ee.send_error(401, err)
     end
@@ -59,13 +60,8 @@ function _M.handle()
         )
 
         if not decrypted then
-            if round_err.raw then
-                ngx.status = round_err.status
-                ngx.header.content_type = round_err.content_type or "application/json"
-                ngx.print(round_err.message)
-                return
-            end
-            return e2ee.send_error(round_err.status, round_err.message, round_err.type)
+            return e2ee.send_error(round_err.status, round_err.message, round_err.type,
+                            round_err.upstream_status)
         end
 
         -- Translate response back to Responses format
@@ -117,13 +113,8 @@ function _M.handle()
             })
 
         if round_err then
-            if round_err.raw then
-                ngx.status = round_err.status
-                ngx.header.content_type = round_err.content_type or "application/json"
-                ngx.print(round_err.message)
-            else
-                e2ee.send_error(round_err.status, round_err.message, round_err.type)
-            end
+            e2ee.send_error(round_err.status, round_err.message, round_err.type,
+                     round_err.upstream_status)
         end
     end
 end

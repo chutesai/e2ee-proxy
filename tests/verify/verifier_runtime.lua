@@ -144,26 +144,23 @@ local models_body = cjson.encode({ data = {
     { id = "plain-model", chute_id = "11111111-2222-3333-4444-555555555555",
       confidential_compute = false },
 } })
-local real_http = require("resty.http")
+local real_upstream = require("e2ee_http")
 -- The API is stubbed; the verifier's socket client stays real.
-local stub_http = { new = function()
-    return {
-        set_timeout = function() end,
-        request_uri = function(_, url)
-            if url:find("/v1/models", 1, true) then
-                calls.models = calls.models + 1
-                return { status = 200, body = models_body }
-            end
-            calls.listings = calls.listings + 1
-            return { status = 200, body = listing_body() }
-        end,
-    }
-end }
+local stub_upstream = setmetatable({
+    get = function(url)
+        if url:find("/v1/models", 1, true) then
+            calls.models = calls.models + 1
+            return { status = 200, body = models_body }
+        end
+        calls.listings = calls.listings + 1
+        return { status = 200, body = listing_body() }
+    end,
+}, { __index = real_upstream })
 local function load_discovery(set_env)
     fresh("e2ee_config", set_env)
-    package.loaded["resty.http"] = real_http
+    package.loaded["e2ee_http"] = real_upstream
     fresh("e2ee_verifier", set_env)
-    package.loaded["resty.http"] = stub_http
+    package.loaded["e2ee_http"] = stub_upstream
     return fresh("e2ee_discovery", set_env)
 end
 local function listing(...)
@@ -183,6 +180,14 @@ check("discovery: an unverified instance is skipped, the verified one chosen",
       tostring(got and got.instance_id) .. " " .. tostring(nonce) .. " " .. tostring(err))
 check("discovery: the chosen entry carries config_id and version",
       got and got.config_id == "cfg-1" and got.version == "v1")
+local locks, listings = disc._sizes()
+check("discovery: an idle listing lock is removed", locks == 0 and listings == 1, locks)
+clock = real_now() + 120
+listing_body = listing(inst(GOOD))
+disc.get_nonce(OTHER_CHUTE, "k", "verify")
+locks, listings = disc._sizes()
+check("discovery: expired listings are swept", locks == 0 and listings == 1, listings)
+clock = nil
 
 disc = load_discovery({})
 calls.listings = 0
@@ -251,7 +256,7 @@ check("uuid: with ALLOW_NON_CONFIDENTIAL an unknown chute passes, not confidenti
 
 -- 5. The handler's re-check refuses with a fixed body (no verifier reason).
 script({ default = "key_binding" })
-package.loaded["resty.http"] = real_http
+package.loaded["e2ee_http"] = real_upstream
 fresh("e2ee_config", { E2EE_VERIFIER_SOCKET = socket_path })
 fresh("e2ee_verifier", { E2EE_VERIFIER_SOCKET = socket_path })
 local released = {}
@@ -271,7 +276,6 @@ check("handler: an instance without a pass is refused with a fixed 503",
 check("handler: the refused instance is released, on every attempt",
       #released == 3 and released[1] == OTHER, #released)
 package.loaded["e2ee_discovery"] = nil
-package.loaded["resty.http"] = nil
 
 print(string.format("%d passed, %d failed", passes, failures))
 if failures > 0 then os.exit(1) end

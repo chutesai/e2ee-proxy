@@ -16,14 +16,20 @@
 --
 -- Nonces are issued per API key, so listings are cached per (chute, key). One
 -- listing per (chute, key) is fetched at a time; concurrent requests wait for
--- it. Caches are module-level (one worker). Upstream calls use lua-resty-http.
+-- it. Caches are module-level (one worker). Upstream calls use lua-resty-http
+-- through lua/e2ee_http.lua (every answer read with a size limit).
+--
+-- What the API sends is checked before use: a model's chute_id and an
+-- instance's instance_id must be UUIDs and its nonces short tokens (they go
+-- into URLs and request headers); other entries are skipped.
 --
 
-local http = require("resty.http")
 local cjson = require("cjson.safe")
 local semaphore = require("ngx.semaphore")
 local config = require("e2ee_config")
 local verifier = require("e2ee_verifier")
+local upstream = require("e2ee_http")
+local text = require("e2ee_text")
 
 local _M = {}
 
@@ -37,10 +43,19 @@ local MODEL_MAP_MAX_STALE = 3600 -- never use a list older than this
 
 -- Listings: { [chute_id .. "|" .. key id] = { instances = [...], expires_at = N } }
 local nonce_cache = {}
--- One listing fetch at a time per cache key: { [cache key] = semaphore }
+-- One listing fetch at a time per cache key: { [cache key] = semaphore }. A lock
+-- nobody holds or waits for is removed.
 local listing_locks = {}
 local LISTING_WAIT_SECONDS = 40
 local MAX_NONCE_TTL = 60
+-- Expired listings are removed at most this often.
+local SWEEP_SECONDS = 60
+local last_sweep = 0
+
+-- The most read of an instance listing and of the model list.
+local MAX_LISTING_BYTES = 1024 * 1024
+local MAX_MODEL_LIST_BYTES = 16 * 1024 * 1024
+local MAX_NONCE_LENGTH = 128
 
 -- The instances each chute's requests used last, most recent first:
 -- { [chute_id] = { instance_id, ... } }
@@ -60,22 +75,16 @@ local allow_non_confidential = os.getenv("ALLOW_NON_CONFIDENTIAL") == "true"
 
 --- Check if a string looks like a UUID
 local function is_uuid(s)
-    if not s or #s ~= 36 then return false end
+    if type(s) ~= "string" or #s ~= 36 then return false end
     return s:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") ~= nil
 end
+_M.is_uuid = is_uuid
 
 --- Fetch models list from API
 local function fetch_model_map(api_key)
-    local httpc = http.new()
-    httpc:set_timeout(10000)
-
-    local res, err = httpc:request_uri(config.models_base() .. "/v1/models", {
-        method = "GET",
-        headers = {
-            ["Authorization"] = "Bearer " .. api_key,
-        },
-        ssl_verify = true,
-    })
+    local res, err = upstream.get(config.models_base() .. "/v1/models",
+                                  { ["Authorization"] = "Bearer " .. api_key },
+                                  10000, MAX_MODEL_LIST_BYTES)
 
     if not res then
         return nil, "model list request failed: " .. (err or "unknown")
@@ -92,10 +101,9 @@ local function fetch_model_map(api_key)
 
     local map = {}
     for _, model in ipairs(data.data) do
-        if type(model) == "table" and type(model.id) == "string"
-                and type(model.chute_id) == "string" then
+        if type(model) == "table" and type(model.id) == "string" and is_uuid(model.chute_id) then
             map[model.id] = {
-                chute_id = model.chute_id,
+                chute_id = model.chute_id:lower(),
                 confidential = model.confidential_compute == true,
             }
         end
@@ -187,9 +195,15 @@ function _M.resolve_chute_id(model, api_key)
     return check_confidential(model, entry)
 end
 
---- An instance entry the proxy can use: string id, a key of 1184 bytes, string nonces.
+local function usable_nonce(nonce)
+    return type(nonce) == "string" and #nonce > 0 and #nonce <= MAX_NONCE_LENGTH
+        and not nonce:find("[^A-Za-z0-9_%.%-]")
+end
+
+--- An instance entry the proxy can use: a UUID instance_id, a key of 1184 bytes,
+-- nonces that are short tokens (letters, digits, "_", "-", ".").
 local function usable_instance(inst)
-    if type(inst) ~= "table" or type(inst.instance_id) ~= "string"
+    if type(inst) ~= "table" or not is_uuid(inst.instance_id)
             or type(inst.e2e_pubkey) ~= "string" or type(inst.nonces) ~= "table" then
         return nil
     end
@@ -199,7 +213,7 @@ local function usable_instance(inst)
     end
     local nonces = {}
     for _, nonce in ipairs(inst.nonces) do
-        if type(nonce) == "string" and nonce ~= "" then
+        if usable_nonce(nonce) then
             nonces[#nonces + 1] = nonce
         end
     end
@@ -209,30 +223,23 @@ end
 
 --- Fetch instances and nonces for a chute
 local function fetch_instances(chute_id, api_key)
-    local httpc = http.new()
-    httpc:set_timeout(30000)
-
-    local url = config.api_base() .. "/e2e/instances/" .. chute_id
-    local res, err = httpc:request_uri(url, {
-        method = "GET",
-        headers = {
-            ["Authorization"] = "Bearer " .. api_key,
-            ["Cache-Control"] = "no-cache, no-store",
-        },
-        ssl_verify = true,
-    })
+    local res, err = upstream.get(config.api_base() .. "/e2e/instances/" .. chute_id, {
+        ["Authorization"] = "Bearer " .. api_key,
+        ["Cache-Control"] = "no-cache, no-store",
+    }, 30000, MAX_LISTING_BYTES)
 
     if not res then
         return nil, "instance discovery failed: " .. (err or "unknown")
     end
 
     if res.status ~= 200 then
-        return nil, "instance discovery returned " .. res.status .. ": " .. (res.body or "")
+        return nil, "instance discovery returned " .. res.status .. ": "
+            .. text.utf8(res.body, 200)
     end
 
     local data = cjson.decode(res.body)
     if type(data) ~= "table" or type(data.instances) ~= "table" then
-        return nil, "invalid instance discovery response: " .. (res.body or ""):sub(1, 200)
+        return nil, "invalid instance discovery response: " .. text.utf8(res.body, 200)
     end
 
     local ttl = tonumber(data.nonce_expires_in) or 55
@@ -263,6 +270,20 @@ local function fetch_instances(chute_id, api_key)
         instances = instances,
         expires_at = ngx.now() + ttl,
     }
+end
+
+--- Remove expired listings (at most every SWEEP_SECONDS).
+local function sweep()
+    local now = ngx.now()
+    if now < last_sweep + SWEEP_SECONDS then
+        return
+    end
+    last_sweep = now
+    for key, cached in pairs(nonce_cache) do
+        if now >= cached.expires_at then
+            nonce_cache[key] = nil
+        end
+    end
 end
 
 local function cache_key(chute_id, api_key)
@@ -440,12 +461,12 @@ function _M.get_nonce(chute_id, api_key, mode)
     end
 
     -- One listing fetch per (chute, key) at a time; the verifier runs outside the lock.
-    local lock = listing_locks[key]
-    if not lock then
-        lock = semaphore.new(1)
-        listing_locks[key] = lock
-    end
     for _ = 1, 2 do
+        local lock = listing_locks[key]
+        if not lock then
+            lock = semaphore.new(1)
+            listing_locks[key] = lock
+        end
         local ok, err = lock:wait(LISTING_WAIT_SECONDS)
         if not ok then
             return nil, nil, "instance listing did not complete: " .. (err or "unknown")
@@ -461,6 +482,10 @@ function _M.get_nonce(chute_id, api_key, mode)
             end
         end
         lock:post(1)
+        if lock:count() == 1 and listing_locks[key] == lock then
+            listing_locks[key] = nil  -- nobody holds or waits for it
+        end
+        sweep()
         if not cached then
             return nil, nil, err
         end
@@ -481,6 +506,14 @@ end
 --- The instance requests for a chute currently stay on (tests and logs).
 function _M.preferred_instance(chute_id)
     return (recent[chute_id] or {})[1]
+end
+
+--- The number of listing locks and cached listings (tests).
+function _M._sizes()
+    local locks, listings = 0, 0
+    for _ in pairs(listing_locks) do locks = locks + 1 end
+    for _ in pairs(nonce_cache) do listings = listings + 1 end
+    return locks, listings
 end
 
 return _M

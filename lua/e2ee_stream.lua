@@ -6,6 +6,10 @@
 --   data: {"e2e": "<base64 nonce || ciphertext || tag>"}
 -- Anything else the relay sends (plaintext usage, error text, comments) is
 -- ignored and counted: it is not authenticated, so it never reaches the client.
+-- Lines that carry nothing sealed are bounded: at most MAX_EXTRA_LINES plus
+-- EXTRA_LINES_PER_CHUNK per sealed chunk, at most MAX_EXTRA_BYTES in all, and
+-- none after MAX_IDLE_SECONDS without a sealed line; past that the stream ends
+-- with an error.
 --
 -- A decrypted chunk carries the instance's own SSE text (OpenAI-shaped events
 -- and its "data: [DONE]"). The reader:
@@ -17,9 +21,10 @@
 --     usage-only event is kept only if the client asked for it
 --     (stream_options.include_usage). Usage is removed from the event's text,
 --     which is otherwise sent exactly as the instance wrote it;
---   - ends the client's stream with [DONE] only after the instance's sealed
---     [DONE], or after every choice (n of them) has had a finish_reason; a
---     stream that stops before that ends with an e2e_stream_incomplete error;
+--   - ends the client's stream with [DONE] only when every choice (n of them)
+--     has had a finish_reason (without a given n, the instance's sealed [DONE]
+--     alone completes a stream that carried no choices); a stream that stops
+--     before that ends with an e2e_stream_incomplete error;
 --   - stops reading when the client has gone away.
 --
 -- What v1 cannot show: a dropped or reordered chunk in the middle of a stream
@@ -32,6 +37,7 @@ cjson.decode_array_with_array_mt(true)
 cjson.encode_number_precision(16)
 local crypto = require("e2ee_crypto")
 local json = require("e2ee_json")
+local text = require("e2ee_text")
 
 local _M = {}
 local Reader = {}
@@ -41,6 +47,12 @@ local NONCE_SIZE = 12
 -- The longest line (relay or decrypted) kept while waiting for its end.
 local MAX_LINE = 8 * 1024 * 1024
 _M.MAX_LINE = MAX_LINE
+-- Relay lines that carry nothing sealed (blank separators included).
+local MAX_EXTRA_LINES = 1024
+local EXTRA_LINES_PER_CHUNK = 4
+local MAX_EXTRA_BYTES = 16 * 1024 * 1024
+-- The proxy's read timeout: no longer between two sealed lines.
+local MAX_IDLE_SECONDS = 300
 
 local function trim_right(s)
     local last = #s
@@ -69,7 +81,9 @@ _M.trim_right = trim_right
 
 --- A reader for one stream.
 -- @param response_sk  the request's response secret key
--- @param opts  include_usage, continuous_usage (booleans), choices (n, default 1);
+-- @param opts  include_usage, continuous_usage (booleans), choices (the request's n:
+--              that many choices must finish; without it, 1 when the stream
+--              carries choices);
 --              on_event(data_text) for each event to send (returns false when the
 --              client is gone); on_end(err) once, unless the client is gone
 function _M.new(response_sk, opts)
@@ -78,12 +92,17 @@ function _M.new(response_sk, opts)
         include_usage = opts.include_usage == true,
         continuous_usage = opts.include_usage == true and opts.continuous_usage == true,
         choices = math.max(1, tonumber(opts.choices) or 1),
+        -- The request's n was given: the stream must carry that many choices.
+        expect_choices = opts.choices ~= nil,
         on_event = opts.on_event,
         on_end = opts.on_end,
         key = nil,
         seen = {},
         plain = "",
         ignored = 0,
+        extra_lines = 0,
+        extra_bytes = 0,
+        progress_at = ngx.now(),
         dropped = 0,
         chunks = 0,
         open_choices = {},
@@ -100,7 +119,7 @@ function _M.usage_options(request)
     if type(request) ~= "table" then
         return false, false, 1
     end
-    local n = tonumber(request.n) or 1
+    local n = math.floor(tonumber(request.n) or 1)
     local options = request.stream_options
     if type(options) ~= "table" then
         return false, false, n
@@ -158,6 +177,12 @@ function Reader:event_line(line)
     end
     if data == "[DONE]" then
         self.sealed_done = true
+        if (self.expect_choices or next(self.open_choices) ~= nil) and not self:complete() then
+            -- A sealed [DONE] before every choice the request asked for has
+            -- finished (or before any arrived) is not a complete answer.
+            return self:fail("e2e_stream_incomplete",
+                             "the stream ended before every choice finished")
+        end
         return self:finish()
     end
     local event = cjson.decode(data)
@@ -213,24 +238,51 @@ function Reader:plaintext(text)
     end
 end
 
+-- A relay line that carries nothing sealed; false when the stream has ended
+-- for carrying too many of them.
+function Reader:extra(line, ignored)
+    if ignored then
+        self.ignored = self.ignored + 1
+    end
+    self.extra_lines = self.extra_lines + 1
+    self.extra_bytes = self.extra_bytes + #line
+    if self.extra_lines > MAX_EXTRA_LINES + EXTRA_LINES_PER_CHUNK * self.chunks
+            or self.extra_bytes > MAX_EXTRA_BYTES then
+        self:fail("e2e_stream_error", "too many relay lines that are not part of the stream")
+        return false
+    end
+    if ngx.now() - self.progress_at > MAX_IDLE_SECONDS then
+        self:fail("e2e_stream_incomplete", "no stream content for " .. MAX_IDLE_SECONDS
+                  .. " seconds")
+        return false
+    end
+    return true
+end
+
 --- One line of the relay's stream (without its newline).
 function Reader:relay_line(line)
     if self.ended then return end
     line = trim_right(line)
-    if line == "" then return end
+    if line == "" then
+        self:extra(line, false)
+        return
+    end
     if line:sub(1, 5) ~= "data:" then
-        self.ignored = self.ignored + 1
+        self:extra(line, true)
         return
     end
     local event = cjson.decode(trim(line:sub(6)))
     if type(event) ~= "table" then
-        self.ignored = self.ignored + 1
+        self:extra(line, true)
         return
     end
     if event.e2e_error ~= nil then
-        -- The relay's own (unauthenticated) error text: logged, never sent.
-        ngx.log(ngx.NOTICE, "relay stream error text: ",
-                tostring(event.e2e_error):sub(1, 300))
+        -- The relay's own (unauthenticated) error text: logged (escaped), never sent.
+        local message = event.e2e_error
+        if type(message) ~= "string" then
+            message = cjson.encode(message) or "?"
+        end
+        ngx.log(ngx.NOTICE, "relay stream error text: ", text.log(message, 300))
     end
     if event.e2e_init ~= nil then
         if self.key then
@@ -241,6 +293,7 @@ function Reader:relay_line(line)
             return self:fail("e2e_stream_error", "stream init failed: " .. (err or "unknown"))
         end
         self.key = key
+        self.progress_at = ngx.now()
     elseif event.e2e ~= nil then
         if not self.key then
             return self:fail("e2e_stream_error", "a chunk came before the stream started")
@@ -259,9 +312,10 @@ function Reader:relay_line(line)
             return self:fail("e2e_stream_error", "chunk decryption failed: " .. (err or "unknown"))
         end
         self.chunks = self.chunks + 1
+        self.progress_at = ngx.now()
         self:plaintext(plaintext)
     else
-        self.ignored = self.ignored + 1
+        self:extra(line, true)
     end
 end
 
