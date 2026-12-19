@@ -104,25 +104,38 @@ function _M.handle()
 
         local stream_state = claude_fmt.new_stream_state(model)
 
+        -- The Messages API always reports usage (message_start, message_delta), so
+        -- the translator receives it from every event.
         local _, round_err = e2ee.e2ee_round_trip(
-            api_key, model, oai_body, true, "/v1/chat/completions",
-            function(line)
-                if line == nil then
-                    -- Stream ended, emit closing events
-                    local end_events = claude_fmt.stream_end(stream_state)
-                    for _, evt in ipairs(end_events) do
-                        ngx.print(evt)
-                        ngx.flush(true)
-                    end
-                else
-                    -- Translate chunk
-                    local events = claude_fmt.stream_chunk_from_openai(stream_state, line)
+            api_key, model, oai_body, true, "/v1/chat/completions", {
+                include_usage = true,
+                continuous_usage = true,
+                on_event = function(data)
+                    local events = claude_fmt.stream_chunk_from_openai(stream_state,
+                                                                       "data: " .. data)
                     for _, evt in ipairs(events) do
+                        if not ngx.print(evt) then
+                            return false  -- the client has gone away
+                        end
+                    end
+                    return ngx.flush(true) ~= nil
+                end,
+                on_end = function(problem)
+                    if problem then
+                        -- An error event, and no closing events: the message is not complete.
+                        ngx.print("event: error\ndata: ", cjson.encode({
+                            type = "error",
+                            error = { type = problem.type, message = problem.message },
+                        }), "\n\n")
+                        ngx.flush(true)
+                        return
+                    end
+                    for _, evt in ipairs(claude_fmt.stream_end(stream_state)) do
                         ngx.print(evt)
                         ngx.flush(true)
                     end
-                end
-            end)
+                end,
+            })
 
         if round_err then
             if round_err.raw then

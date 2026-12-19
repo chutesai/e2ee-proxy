@@ -285,6 +285,11 @@ VERIFIER_BIN=${E2EE_VERIFIER_BIN:-/opt/chutes-attest/bin/chutes-attest}
 VERIFIER_DIR=${E2EE_VERIFIER_DIR:-/run/e2ee-verifier}
 SIDECAR_PID=""
 
+case "${E2EE_STREAM_MODE:-stream}" in
+    stream|buffered) ;;
+    *) die "E2EE_STREAM_MODE must be stream or buffered" ;;
+esac
+
 for switch in E2EE_ALLOW_UNVERIFIED_KEYS E2EE_REQUIRE_WORKLOAD_BINDING ALLOW_NON_CONFIDENTIAL; do
     case "${!switch:-false}" in
         true|false) ;;
