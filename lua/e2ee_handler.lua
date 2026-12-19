@@ -10,10 +10,9 @@
 
 local crypto = require("e2ee_crypto")
 local discovery = require("e2ee_discovery")
+local config = require("e2ee_config")
 local cjson = require("cjson.safe")
 local http = require("resty.http")
-
-local API_BASE = "https://api.chutes.ai"
 
 local _M = {}
 
@@ -23,12 +22,18 @@ function _M.get_api_key()
 
     -- Check x-api-key first (Anthropic SDK uses this)
     local key = headers["x-api-key"]
+    if type(key) == "table" then
+        return nil, "repeated x-api-key header"
+    end
     if key then
         return key
     end
 
     -- Fall back to Authorization header (OpenAI SDK)
     local auth = headers["Authorization"]
+    if type(auth) == "table" then
+        return nil, "repeated Authorization header"
+    end
     if not auth then
         return nil, "missing Authorization header"
     end
@@ -111,20 +116,23 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, o
     local err
 
     -- Resolve model -> chute_id
-    local chute_id
-    chute_id, err = discovery.resolve_chute_id(model, api_key)
+    local chute_id, status
+    chute_id, err, status = discovery.resolve_chute_id(model, api_key)
     if not chute_id then
-        return nil, {status = 404, message = err}
+        return nil, {status = status or 404, message = err}
     end
 
-    -- Try up to 2 times (retry on nonce errors)
-    local res, httpc, response_sk
-    for attempt = 1, 2 do
-        -- Get nonce (force refresh on retry)
-        local instance, nonce
-        if attempt > 1 then
-            discovery.invalidate_nonces(chute_id)
+    -- Up to three attempts: a rejected nonce lists the chute again, and an
+    -- instance whose listed key does not work is left for another one.
+    local MAX_ATTEMPTS = 3
+    local res, httpc, response_sk, instance
+    local relist = false
+    for attempt = 1, MAX_ATTEMPTS do
+        if relist then
+            discovery.invalidate_nonces(chute_id, api_key)
+            relist = false
         end
+        local nonce
         instance, nonce, err = discovery.get_nonce(chute_id, api_key)
         if not instance then
             return nil, {status = 503, message = err}
@@ -134,56 +142,73 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, o
                 " chute=", chute_id)
 
         -- Build encrypted request
-        local blob
-        blob, response_sk, err = crypto.build_e2ee_request(instance.e2e_pubkey, body_json)
+        local blob, kind
+        blob, response_sk, err, kind = crypto.build_e2ee_request(instance.e2e_pubkey, body_json)
         if not blob then
-            return nil, {status = 500, message = "encryption failed: " .. (err or "unknown")}
+            if kind == "body" then
+                return nil, {status = 400, message = err}
+            end
+            if kind ~= "key" then
+                return nil, {status = 500, message = "encryption failed: " .. (err or "unknown")}
+            end
+            ngx.log(ngx.WARN, "instance ", instance.instance_id, " has an unusable key: ", err)
+            discovery.release_instance(chute_id, instance.instance_id)
+            if attempt == MAX_ATTEMPTS then
+                return nil, {status = 502, message = "no listed instance has a usable key"}
+            end
+            goto continue
         end
 
         -- Connect to upstream
         httpc = http.new()
         httpc:set_timeouts(5000, 30000, 300000)
 
-        local url_parts = httpc:parse_uri(API_BASE .. "/e2e/invoke")
-        local scheme, host, port, path = url_parts[1], url_parts[2], url_parts[3], url_parts[4]
+        do
+            local url_parts = httpc:parse_uri(config.api_base() .. "/e2e/invoke")
+            local scheme, host, port, path = url_parts[1], url_parts[2], url_parts[3], url_parts[4]
+            local default_port = (scheme == "https" and port == 443)
+                or (scheme == "http" and port == 80)
 
-        local ok
-        ok, err = httpc:connect(host, port)
-        if not ok then
-            return nil, {status = 502, message = "upstream connect failed: " .. (err or "unknown")}
-        end
-
-        if scheme == "https" then
-            local session
-            session, err = httpc:ssl_handshake(nil, host, true)
-            if not session then
-                return nil, {status = 502, message = "upstream SSL failed: " .. (err or "unknown")}
+            local ok
+            ok, err = httpc:connect(host, port)
+            if not ok then
+                return nil, {status = 502, message = "upstream connect failed: " .. (err or "unknown")}
             end
-        end
 
-        -- Send request
-        res, err = httpc:request({
-            method = "POST",
-            path = path,
-            body = blob,
-            headers = {
-                ["Host"] = host,
-                ["Authorization"] = "Bearer " .. api_key,
-                ["X-Chute-Id"] = chute_id,
-                ["X-Instance-Id"] = instance.instance_id,
-                ["X-E2E-Nonce"] = nonce,
-                ["X-E2E-Stream"] = tostring(is_streaming),
-                ["X-E2E-Path"] = e2e_path,
-                ["Content-Type"] = "application/octet-stream",
-            },
-        })
+            if scheme == "https" then
+                local session
+                session, err = httpc:ssl_handshake(nil, host, true)
+                if not session then
+                    httpc:close()
+                    return nil, {status = 502, message = "upstream SSL failed: " .. (err or "unknown")}
+                end
+            end
+
+            -- Send request
+            res, err = httpc:request({
+                method = "POST",
+                path = path,
+                body = blob,
+                headers = {
+                    ["Host"] = default_port and host or (host .. ":" .. port),
+                    ["Authorization"] = "Bearer " .. api_key,
+                    ["X-Chute-Id"] = chute_id,
+                    ["X-Instance-Id"] = instance.instance_id,
+                    ["X-E2E-Nonce"] = nonce,
+                    ["X-E2E-Stream"] = tostring(is_streaming),
+                    ["X-E2E-Path"] = e2e_path,
+                    ["Content-Type"] = "application/octet-stream",
+                },
+            })
+        end
 
         if not res then
+            httpc:close()
             return nil, {status = 502, message = "upstream request failed: " .. (err or "unknown")}
         end
 
-        -- Retry on 403 nonce errors
-        if res.status == 403 and attempt < 2 then
+        -- Retry on 403 nonce errors (the same instance, listed again)
+        if res.status == 403 and attempt < MAX_ATTEMPTS then
             local err_body = res:read_body()
             ngx.log(ngx.WARN, "403 on attempt ", attempt,
                     ": instance=", instance.instance_id,
@@ -191,23 +216,30 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, o
             if err_body and err_body:find("nonce") then
                 ngx.log(ngx.WARN, "nonce rejected, retrying with fresh nonce")
                 httpc:close()
-                -- continue to next attempt
+                relist = true
             else
                 -- Non-nonce 403, passthrough
-                local body_text = err_body or ""
                 httpc:set_keepalive()
-                return nil, {status = 403, message = body_text, raw = true}
+                return nil, {status = 403, message = err_body or "", raw = true}
             end
         else
             break
         end
+        ::continue::
     end
 
-    -- Non-200: passthrough error
+    -- Non-200: passthrough error. An instance that is at capacity, gone or
+    -- failing is left: the next request moves to another one. (A 429 for the
+    -- account's own limits keeps the instance.)
     if res.status ~= 200 then
         local err_body = res:read_body() or ""
+        local status = res.status
+        if status == 404 or status == 410 or status >= 500
+                or (status == 429 and err_body:find("capacity", 1, true)) then
+            discovery.release_instance(chute_id, instance.instance_id)
+        end
         httpc:set_keepalive()
-        return nil, {status = res.status, message = err_body, raw = true,
+        return nil, {status = status, message = err_body, raw = true,
                      content_type = res.headers["Content-Type"]}
     end
 
@@ -223,6 +255,7 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, o
         decrypted, err = crypto.decrypt_response(response_blob, response_sk)
         if not decrypted then
             httpc:set_keepalive()
+            discovery.release_instance(chute_id, instance.instance_id)
             return nil, {status = 502, message = "failed to decrypt response: " .. (err or "unknown")}
         end
 
@@ -278,6 +311,7 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, o
 
                     elseif event_type == "error" then
                         ngx.log(ngx.ERR, "stream error: ", event_err)
+                        discovery.release_instance(chute_id, instance.instance_id)
                         on_chunk("data: " .. cjson.encode({
                             error = {message = event_err}
                         }))
@@ -309,6 +343,30 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, o
         httpc:set_keepalive()
         return true, nil
     end
+end
+
+--- GET /v1/models: the model list from CHUTES_MODELS_BASE, passed through (no E2EE).
+function _M.handle_models()
+    local headers = ngx.req.get_headers()
+    local auth = headers["Authorization"]
+    if type(auth) ~= "string" and type(headers["x-api-key"]) == "string" then
+        auth = "Bearer " .. headers["x-api-key"]
+    end
+    local args = ngx.var.args
+    local httpc = http.new()
+    httpc:set_timeout(15000)
+    local res, err = httpc:request_uri(config.models_base() .. "/v1/models"
+                                       .. (args and ("?" .. args) or ""), {
+        method = "GET",
+        headers = { ["Authorization"] = type(auth) == "string" and auth or nil },
+        ssl_verify = true,
+    })
+    if not res then
+        return _M.send_error(502, "model list request failed: " .. (err or "unknown"))
+    end
+    ngx.status = res.status
+    ngx.header.content_type = res.headers["Content-Type"] or "application/json"
+    ngx.print(res.body or "")
 end
 
 --- Main handler for /v1/chat/completions (and other /v1/* paths)
