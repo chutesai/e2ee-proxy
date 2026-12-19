@@ -5,9 +5,9 @@ An OpenResty-based reverse proxy that provides **end-to-end encryption** for the
 ## Architecture
 
 ```
-Client (OpenAI SDK / Anthropic SDK)
+Client (OpenAI SDK / Anthropic SDK / Claude Code / Codex / ...)
     │
-    ▼  HTTPS (TLS)
+    ▼  HTTP on the loopback interface (or HTTPS, see "Listener and TLS")
 ┌──────────────┐
 │  E2EE Proxy  │  ← You are here
 │  (OpenResty) │
@@ -20,22 +20,24 @@ Client (OpenAI SDK / Anthropic SDK)
   GPU Instance (decrypts with instance private key)
 ```
 
-The proxy runs locally (or in your infrastructure) and speaks the standard OpenAI API, the Claude Messages API, and the OpenAI Responses API. Clients point at `https://e2ee-local-proxy.chutes.dev:8443` instead of `api.chutes.ai`. The proxy handles format translation, key exchange, encryption, nonce management, and streaming decryption transparently.
+The proxy runs locally (or in your infrastructure) and speaks the standard OpenAI API, the Claude Messages API, and the OpenAI Responses API. Clients point at `http://127.0.0.1:8000` instead of `api.chutes.ai`. The proxy handles format translation, key exchange, encryption, nonce management, and streaming decryption transparently.
+
+> **The embedded certificate mode is withdrawn.** Earlier images served a certificate for `e2ee-local-proxy.chutes.dev` whose private key was shipped inside the public image, and a private key distributed that way is not secret. Do not use that name or `https://e2ee-local-proxy.chutes.dev:8443` any more; point clients at `http://127.0.0.1:8000` (or at your own HTTPS listener, below). Images published before this change (`parachutes/e2ee-proxy:latest` and `:0.0.1`) still contain that mode; do not run them.
 
 ## Quick Start
 
-```bash
-docker run -p 8443:443 parachutes/e2ee-proxy:latest
-```
+Build the image (see [Building](#building)), then publish its port on the host's loopback interface only:
 
-The embedded TLS certificate is valid for `e2ee-local-proxy.chutes.dev`, which resolves to `127.0.0.1`. Use this hostname to avoid certificate errors:
+```bash
+docker run --rm -p 127.0.0.1:8000:8000 e2ee-proxy
+```
 
 ```python
 # OpenAI SDK
 from openai import OpenAI
 client = OpenAI(
     api_key="cpk_...",
-    base_url="https://e2ee-local-proxy.chutes.dev:8443/v1",
+    base_url="http://127.0.0.1:8000/v1",
 )
 resp = client.chat.completions.create(
     model="deepseek-ai/DeepSeek-V3.1-TEE",
@@ -46,7 +48,7 @@ resp = client.chat.completions.create(
 import anthropic
 client = anthropic.Anthropic(
     api_key="cpk_...",
-    base_url="https://e2ee-local-proxy.chutes.dev:8443",
+    base_url="http://127.0.0.1:8000",
 )
 resp = client.messages.create(
     model="deepseek-ai/DeepSeek-V3.1-TEE",
@@ -57,7 +59,7 @@ resp = client.messages.create(
 # OpenAI Responses API
 client = OpenAI(
     api_key="cpk_...",
-    base_url="https://e2ee-local-proxy.chutes.dev:8443/v1",
+    base_url="http://127.0.0.1:8000/v1",
 )
 resp = client.responses.create(
     model="deepseek-ai/DeepSeek-V3.1-TEE",
@@ -65,92 +67,116 @@ resp = client.responses.create(
 )
 ```
 
-## Why the TLS Cert Is Protected
+Plain HTTP is safe here because the hop from the client to the proxy stays on the machine's loopback interface; everything that leaves the machine goes over HTTPS, and the request body is end-to-end encrypted. Your Chutes API key travels from the client to the proxy as it would to any local tool. Do not publish the port on other interfaces (`-p 8000:8000` publishes it on all of them); use HTTPS for a proxy that other machines reach.
 
-The default deployment embeds a TLS certificate and private key directly inside a **protected shared library** (`libe2ee_proxy.so`). This is necessary because:
+### Clients
 
-1. **Certificate Transparency (CT) monitors** like CertSpotter continuously scan for newly-issued certificates and cross-reference them against public key material found in container images, GitHub repos, and package registries.
-2. If the private key is stored as a plaintext file (even temporarily during a Docker build), automated scanners **will detect it, flag it, and the CA will revoke the certificate** — often within hours.
-3. By embedding the cert material into a compiled and obfuscated shared library, the key material is not recognizable to scanners.
+Every client below takes a base URL and works with `http://`. Each was run against the proxy (with a local stand-in for the Chutes API) for a non-streaming and a streaming request in the plain HTTP mode, and all but Open WebUI also in the local-CA mode.
 
-## TLS Modes
+| Client | Base URL setting (plain HTTP) | Trusting the local CA (`TLS_LOCAL_CA`) | Checked with |
+|---|---|---|---|
+| OpenAI Python SDK | `OpenAI(base_url="http://127.0.0.1:8000/v1")` | `SSL_CERT_FILE=ca.pem` | openai 3.74.1 (chat completions, Responses API) |
+| Anthropic Python SDK | `Anthropic(base_url="http://127.0.0.1:8000")` | `SSL_CERT_FILE=ca.pem` | anthropic 2.23.0 |
+| Claude Code | `ANTHROPIC_BASE_URL=http://127.0.0.1:8000` | `NODE_EXTRA_CA_CERTS=ca.pem` | 2.1.346 (`claude -p`) |
+| Codex | a `[model_providers.<name>]` entry with `base_url = "http://127.0.0.1:8000/v1"` and `wire_api = "responses"` (current Codex no longer accepts `"chat"`) | `SSL_CERT_FILE=ca.pem` | codex-cli 0.179.0 (`codex exec`) |
+| LiteLLM | `api_base="http://127.0.0.1:8000/v1"` with an `openai/` model, or `http://127.0.0.1:8000` with an `anthropic/` model | `SSL_CERT_FILE=ca.pem` | litellm 1.114.1 |
+| Open WebUI | OpenAI API connection URL `http://127.0.0.1:8000/v1` (`OPENAI_API_BASE_URL`); in one compose stack `http://e2ee-proxy:8000/v1` with `PROXY_HOSTNAMES=e2ee-proxy` | — | open-webui 0.14.3 (model list, chat) |
 
-The proxy supports three TLS certificate modes, selected via environment variables at container startup.
+In one Docker Compose stack, reach the proxy by its service name and add that name to `PROXY_HOSTNAMES`; do not publish its port at all:
 
-### 1. Embedded (Default)
-
-Certs are loaded at runtime from the protected `.so`. No files on disk. This is the production mode.
-
-```bash
-docker run -p 8443:443 parachutes/e2ee-proxy:latest
+```yaml
+services:
+  e2ee-proxy:
+    image: e2ee-proxy
+    environment:
+      PROXY_HOSTNAMES: e2ee-proxy
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    environment:
+      OPENAI_API_BASE_URL: http://e2ee-proxy:8000/v1
+      OPENAI_API_KEY: ${CHUTES_API_KEY}
+    ports:
+      - "127.0.0.1:3000:8080"
 ```
 
-### 2. Self-Signed (Local Development)
+## Listener and TLS
 
-Generates a certificate at startup. Useful for local development and testing.
+The listener mode is selected with environment variables at container start; the first match wins.
 
-```bash
-docker run -p 8443:443 \
-  -e TLS_SELF_SIGNED=true \
-  -e TLS_DOMAIN=myproxy.local \
-  parachutes/e2ee-proxy:latest
-```
+### 1. Plain HTTP (default)
 
-The container prints instructions for trusting the cert. To extract it:
+HTTP on port 8000. The container listens on all interfaces of its own network namespace; the `-p 127.0.0.1:8000:8000` above keeps it on the host's loopback interface. With `--network host` there is no such separation: set `PROXY_LISTEN_ADDRESS=127.0.0.1`.
 
-```bash
-docker cp $(docker ps -qf ancestor=parachutes/e2ee-proxy):/tmp/ssl.crt ./ssl.crt
+Earlier images listened on ports 443 and 80; a `-p 8443:443` mapping now reaches nothing. Use `-p 127.0.0.1:8000:8000`, or `-p 127.0.0.1:8443:8443` for the TLS modes.
 
-# macOS
-sudo security add-trusted-cert -d -r trustRoot \
-  -k /Library/Keychains/System.keychain ssl.crt
+### 2. Your own certificate
 
-# Linux (Debian/Ubuntu)
-sudo cp ssl.crt /usr/local/share/ca-certificates/e2ee-proxy.crt
-sudo update-ca-certificates
-
-# Windows (PowerShell as Admin)
-Import-Certificate -FilePath ssl.crt -CertStoreLocation Cert:\LocalMachine\Root
-```
-
-`TLS_DOMAIN` defaults to `localhost` if not set.
-
-### 3. Custom Certificate
-
-Bring your own cert and key files via volume mounts.
+For a proxy that other machines reach. HTTPS on port 8443 with your certificate and key:
 
 ```bash
-docker run -p 8443:443 \
+docker run --rm -p 8443:8443 \
   -v /path/to/cert.pem:/certs/cert.pem:ro \
   -v /path/to/key.pem:/certs/key.pem:ro \
-  -v /path/to/ca.pem:/certs/ca.pem:ro \
   -e TLS_CERT=/certs/cert.pem \
   -e TLS_KEY=/certs/key.pem \
-  -e TLS_CA=/certs/ca.pem \
-  -e TLS_DOMAIN=mydomain.com \
-  parachutes/e2ee-proxy:latest
+  -e PROXY_HOSTNAMES=proxy.example.internal \
+  e2ee-proxy
 ```
 
-`TLS_CA` is optional — if provided, it's appended to the cert chain.
+`TLS_CA` (optional) names a file with the intermediate certificates; it is appended to the chain. The files are read once, by the OpenResty master process when it starts (before it drops privileges), so a key file that only root can read works.
 
-### Environment Variable Reference
+### 3. Per-install local CA
+
+For clients that refuse `http://`. On first start the proxy creates a certificate authority for this installation in `/data/tls` and issues the server certificate from it:
+
+```bash
+docker run --rm -p 127.0.0.1:8443:8443 -v e2ee-proxy-data:/data \
+  -e TLS_LOCAL_CA=true e2ee-proxy
+docker cp <container>:/data/tls/ca.pem ./e2ee-proxy-ca.pem
+```
+
+- The CA may certify only `localhost`, the DNS names in `PROXY_HOSTNAMES` and names under them (its name constraints permit those names and exclude every IP address), so even a copy of its key cannot certify other sites. Connect with a name: `https://localhost:8443`. IP addresses are not in the certificate. If a client resolves `localhost` to `::1` only, also publish the port there (`-p [::1]:8443:8443`).
+- The CA key and the server key stay in the volume (`0600`). At start, the server certificate is reissued when it is within 30 days of expiry, when the names change, or when it no longer matches the CA or its key. A name that the CA does not cover stops the start with a message; remove `/data/tls` to create a new CA (clients then need to trust the new one).
+- Trust `ca.pem` in each client (table above) or in the system store: macOS `security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain e2ee-proxy-ca.pem`, Debian/Ubuntu `cp e2ee-proxy-ca.pem /usr/local/share/ca-certificates/e2ee-proxy.crt && update-ca-certificates`, Windows `Import-Certificate -FilePath e2ee-proxy-ca.pem -CertStoreLocation Cert:\LocalMachine\Root`.
+- The certificates have the fields that Python 3.13's strict verification (`VERIFY_X509_STRICT`) requires.
+
+`TLS_SELF_SIGNED=true` selects this mode for one more release and prints a deprecation line; `TLS_DOMAIN` is added to `PROXY_HOSTNAMES` the same way.
+
+### Local access
+
+- **Host names.** The proxy answers only requests whose `Host` is `localhost`, `127.0.0.1`, `[::1]` or a name in `PROXY_HOSTNAMES`; others get `403`. This keeps a web page from reaching the proxy through DNS rebinding.
+- **CORS** is off: no `Access-Control-*` headers are sent and preflight requests are refused. To let a browser application call the proxy, set `CORS_ALLOW_ORIGINS` to its origins (comma-separated, for example `http://localhost:3000`), or to `*`.
+- **Logs** carry no nonce, API key or key prefix; the access log records the path without its query string. Request bodies are kept in memory, never in temporary files.
+
+### Environment variable reference
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `TLS_CERT` | Path to PEM certificate file | *(none)* |
-| `TLS_KEY` | Path to PEM private key file | *(none)* |
-| `TLS_CA` | Path to PEM CA chain file (optional) | *(none)* |
-| `TLS_SELF_SIGNED` | Set to `true` to generate a self-signed cert | `false` |
-| `TLS_DOMAIN` | Domain for server_name and self-signed cert SAN | `localhost` (self-signed) / `_` (catch-all) |
+| `PROXY_PORT` | Listener port | `8000` (HTTP), `8443` (TLS) |
+| `PROXY_LISTEN_ADDRESS` | Listener address inside the container | `0.0.0.0` |
+| `PROXY_HOSTNAMES` | Extra names the proxy answers to (comma-separated); also the local CA's names | *(none)* |
+| `CORS_ALLOW_ORIGINS` | Origins allowed to call the proxy from a browser, or `*` | *(none: CORS off)* |
+| `TLS_CERT` / `TLS_KEY` | Your certificate and key (PEM) | *(none)* |
+| `TLS_CA` | Intermediate certificates appended to `TLS_CERT` | *(none)* |
+| `TLS_LOCAL_CA` | `true`: HTTPS with a per-install local CA in `$E2EE_DATA_DIR/tls` | `false` |
+| `E2EE_DATA_DIR` | Directory for the local CA | `/data` |
 | `ALLOW_NON_CONFIDENTIAL` | Set to `true` to allow non-TEE models | `false` |
 
-### Mode Priority
+## Building
 
-If multiple variables are set, the first match wins:
+```bash
+./build.sh --crypto /path/to/crypto --tag e2ee-proxy
+```
 
-1. `TLS_CERT` + `TLS_KEY` → custom mode
-2. `TLS_SELF_SIGNED=true` → self-signed mode
-3. Neither → embedded mode
+`--crypto` names the directory with the ML-KEM-768, HKDF and ChaCha20-Poly1305 sources the native library is built from (`secure_crypto.{c,h}` and `mlkem/`); the image carries no certificate or key.
+
+## Tests
+
+```bash
+OPENRESTY_BIN=/usr/local/openresty/bin/openresty python3.13 -m pytest tests/listener
+```
+
+The listener tests start `entrypoint.sh` with a local OpenResty and check the listener modes, the Host allowlist, CORS, that the TLS key is read only at start, and that the local CA's certificate passes Python 3.13's strict verification.
 
 ## Confidential Compute Requirement
 
@@ -167,7 +193,7 @@ Set ALLOW_NON_CONFIDENTIAL=true to override.
 To bypass this check (e.g. for testing):
 
 ```bash
-docker run -p 8443:443 -e ALLOW_NON_CONFIDENTIAL=true parachutes/e2ee-proxy:latest
+docker run --rm -p 127.0.0.1:8000:8000 -e ALLOW_NON_CONFIDENTIAL=true e2ee-proxy
 ```
 
 ## API Endpoints
@@ -183,7 +209,7 @@ The proxy exposes multiple API formats — requests to `/v1/messages` and `/v1/r
 | `POST /v1/responses` | E2EE encrypted (OpenAI Responses API format, translated to chat completions) |
 | `POST /v1/completions` | E2EE encrypted |
 | `POST /v1/*` | E2EE encrypted (any v1 path) |
-| `OPTIONS *` | CORS preflight (204) |
+| `OPTIONS *` | CORS preflight: `204` for an origin in `CORS_ALLOW_ORIGINS`, else `403` |
 
 All other paths return 404.
 

@@ -1,91 +1,293 @@
 #!/bin/bash
 #
-# E2EE proxy entrypoint - handles TLS certificate setup and starts OpenResty.
+# e2ee-proxy entrypoint: picks the listener, writes the generated nginx
+# fragments and starts OpenResty in the foreground.
 #
-# TLS modes (checked in order):
-#   1. Custom cert:    TLS_CERT + TLS_KEY env vars point to PEM files
-#   2. Self-signed:    TLS_SELF_SIGNED=true generates a cert at startup
-#   3. Embedded:       (default) certs loaded from native .so at runtime
+# Listener modes (first match wins):
+#   1. TLS_CERT + TLS_KEY   HTTPS on PROXY_PORT (default 8443) with your own
+#                           certificate; TLS_CA (optional) is appended to the
+#                           chain.
+#   2. TLS_LOCAL_CA=true    HTTPS on PROXY_PORT (default 8443) with a leaf from
+#                           a CA created for this installation in
+#                           $E2EE_DATA_DIR/tls (default /data/tls).
+#   3. (default)            plain HTTP on PROXY_PORT (default 8000).
 #
-set -e
+# The container listens on PROXY_LISTEN_ADDRESS (default 0.0.0.0) inside its
+# own network namespace; publish the port on the host's loopback only
+# (docker run -p 127.0.0.1:8000:8000 ...).
+#
+# Certificate and key files are read once by the master process at start
+# (static ssl_certificate directives), never by the workers.
+#
+# For running outside the image: OPENRESTY_BIN and NGINX_PREFIX point at
+# another OpenResty installation.
+#
+set -euo pipefail
 
-TLS_MODE="embedded"
+OPENRESTY_BIN=${OPENRESTY_BIN:-/usr/local/openresty/bin/openresty}
+NGINX_PREFIX=${NGINX_PREFIX:-/usr/local/openresty/nginx}
+GEN_DIR="$NGINX_PREFIX/conf/generated"
+DATA_DIR=${E2EE_DATA_DIR:-/data}
+LISTEN_ADDRESS=${PROXY_LISTEN_ADDRESS:-0.0.0.0}
 
-# --- Mode 1: Custom cert files ---
-if [ -n "${TLS_CERT:-}" ] && [ -n "${TLS_KEY:-}" ]; then
-    TLS_MODE="custom"
-    echo "=== TLS mode: custom certificate ==="
+log() { echo "e2ee-proxy: $*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
 
-    cp "$TLS_CERT" /tmp/ssl.crt
-    cp "$TLS_KEY" /tmp/ssl.key
-    chmod 600 /tmp/ssl.key
+openssl_bin() {
+    if [ -x /usr/local/openresty/openssl3/bin/openssl ]; then
+        echo /usr/local/openresty/openssl3/bin/openssl
+    else
+        command -v openssl || die "openssl is needed for TLS_LOCAL_CA"
+    fi
+}
 
-    if [ -n "${TLS_CA:-}" ]; then
-        cp "$TLS_CA" /tmp/ssl.ca
-        echo "  CA chain: $TLS_CA"
+# --- Names the proxy answers to (Host allowlist and local-CA SANs) ---------
+
+NAMES=(localhost 127.0.0.1 ::1)
+add_name() {
+    local name
+    name=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
+    name=${name#\[}
+    name=${name%\]}
+    [ -n "$name" ] || return 0
+    [[ "$name" =~ ^[a-z0-9.:_-]+$ ]] || die "invalid name in PROXY_HOSTNAMES: '$1'"
+    if [[ "$name" == *:* ]] && ! { [[ "$name" =~ ^[0-9a-f:.]+$ ]] \
+            && { [[ "$name" == *::* ]] || [ "$(tr -cd ':' <<< "$name" | wc -c)" -eq 7 ]; }; }; then
+        die "invalid name in PROXY_HOSTNAMES: '$1' (names carry no port)"
+    fi
+    local existing
+    for existing in "${NAMES[@]}"; do
+        [ "$existing" = "$name" ] && return 0
+    done
+    NAMES+=("$name")
+}
+IFS=', ' read -r -a hostnames <<< "${PROXY_HOSTNAMES:-}"
+for name in "${hostnames[@]}"; do
+    add_name "$name"
+done
+if [ -n "${TLS_DOMAIN:-}" ]; then
+    log "TLS_DOMAIN is deprecated and will be removed; add the name to PROXY_HOSTNAMES instead."
+    add_name "$TLS_DOMAIN"
+fi
+
+is_ipv4() { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
+is_ipv6() { [[ "$1" == *:* ]]; }
+
+[[ "$LISTEN_ADDRESS" =~ ^[0-9a-fA-F.:]+$ ]] || die "invalid PROXY_LISTEN_ADDRESS: '$LISTEN_ADDRESS'"
+if is_ipv6 "$LISTEN_ADDRESS"; then
+    LISTEN_ADDRESS="[$LISTEN_ADDRESS]"
+fi
+[[ "${PROXY_PORT:-8000}" =~ ^[0-9]{1,5}$ ]] || die "invalid PROXY_PORT: '${PROXY_PORT}'"
+
+# --- Listener mode ------------------------------------------------------------
+
+if [ "${TLS_SELF_SIGNED:-}" = "true" ]; then
+    log "TLS_SELF_SIGNED is deprecated and will be removed; it now selects TLS_LOCAL_CA=true."
+    TLS_LOCAL_CA=true
+fi
+
+case "${TLS_LOCAL_CA:-false}" in
+    true|false) ;;
+    *) die "TLS_LOCAL_CA must be true or false, not '${TLS_LOCAL_CA}'" ;;
+esac
+
+if [ -n "${TLS_CERT:-}" ] || [ -n "${TLS_KEY:-}" ]; then
+    [ -n "${TLS_CERT:-}" ] && [ -n "${TLS_KEY:-}" ] || die "set both TLS_CERT and TLS_KEY"
+    MODE=tls-cert
+elif [ "${TLS_LOCAL_CA:-false}" = "true" ]; then
+    MODE=tls-local-ca
+else
+    MODE=http
+fi
+
+mkdir -p "$GEN_DIR"
+umask 022
+
+conf_path() {
+    [[ "$1" != *[\"\;\$\\]* && "$1" != *$'\n'* ]] || die "unsupported character in path: $1"
+    printf '"%s"' "$1"
+}
+
+write_tls_listen() {
+    local chain key port=${PROXY_PORT:-8443}
+    chain=$(conf_path "$1")
+    key=$(conf_path "$2")
+    cat > "$GEN_DIR/listen.conf" <<EOF
+listen $LISTEN_ADDRESS:$port ssl;
+ssl_certificate $chain;
+ssl_certificate_key $key;
+ssl_protocols TLSv1.2 TLSv1.3;
+ssl_session_tickets off;
+EOF
+    log "listening on https://$LISTEN_ADDRESS:$port"
+}
+
+# Creates (once) a P-256 CA that may certify only the DNS names in NAMES (its
+# name constraints permit those names and exclude every IP address), and
+# issues (again when it expires within 30 days or the names change) a leaf for
+# those DNS names. IP addresses are left out of the certificate: some clients
+# refuse an IP address in a leaf under a CA with IP-address constraints.
+local_ca() {
+    local openssl tls_dir san constraints name
+    local -a dns_names=()
+    openssl=$(openssl_bin)
+    tls_dir="$DATA_DIR/tls"
+    if ! mountpoint -q "$DATA_DIR" 2>/dev/null; then
+        log "WARNING: $DATA_DIR is not a mounted volume; the local CA changes when the container is recreated."
+    fi
+    (umask 077 && mkdir -p "$tls_dir")
+    chmod 0700 "$tls_dir"
+
+    for name in "${NAMES[@]}"; do
+        if is_ipv4 "$name" || is_ipv6 "$name"; then
+            continue
+        fi
+        dns_names+=("$name")
+    done
+    san=""
+    constraints=""
+    for name in "${dns_names[@]}"; do
+        san+="DNS:$name,"
+        constraints+="permitted;DNS:$name,"
+    done
+    san=${san%,}
+    constraints+="excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:::/::"
+
+    local names_now
+    names_now=$(printf '%s\n' "${dns_names[@]}" | sort -u)
+
+    if [ ! -s "$tls_dir/ca.pem" ] || [ ! -s "$tls_dir/ca.key" ]; then
+        log "creating a local CA in $tls_dir"
+        rm -f "$tls_dir/ca.pem" "$tls_dir/ca.key" "$tls_dir/ca-names" \
+              "$tls_dir/server.pem" "$tls_dir/server.key" "$tls_dir/server-names"
+        cat > "$tls_dir/ca.cnf" <<EOF
+[req]
+distinguished_name = dn
+prompt = no
+[dn]
+CN = e2ee-proxy local CA $("$openssl" rand -hex 4)
+[v3_ca]
+basicConstraints = critical, CA:TRUE, pathlen:0
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+nameConstraints = critical, $constraints
+EOF
+        (umask 077 && "$openssl" genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+            -out "$tls_dir/ca.key" 2>/dev/null)
+        "$openssl" req -x509 -new -key "$tls_dir/ca.key" -sha256 -days 3650 \
+            -config "$tls_dir/ca.cnf" -extensions v3_ca -out "$tls_dir/ca.pem"
+        printf '%s\n' "$names_now" > "$tls_dir/ca-names"
+        rm -f "$tls_dir/ca.cnf"
     fi
 
-    echo "  Cert: $TLS_CERT"
-    echo "  Key:  $TLS_KEY"
+    # The CA's name constraints are fixed when it is created.
+    local missing
+    missing=$(comm -23 <(printf '%s\n' "$names_now") <(sort -u "$tls_dir/ca-names"))
+    if [ -n "$missing" ]; then
+        die "the local CA in $tls_dir does not cover: $(echo $missing). Remove $tls_dir to create a new CA (clients then need to trust the new one)."
+    fi
 
-# --- Mode 2: Self-signed cert ---
-elif [ "${TLS_SELF_SIGNED:-}" = "true" ]; then
-    TLS_MODE="self-signed"
-    DOMAIN="${TLS_DOMAIN:-localhost}"
-    echo "=== TLS mode: self-signed certificate ==="
-    echo "  Domain: $DOMAIN"
+    if [ ! -s "$tls_dir/server.pem" ] || [ ! -s "$tls_dir/server.key" ] \
+        || ! "$openssl" x509 -in "$tls_dir/server.pem" -noout -checkend 2592000 >/dev/null \
+        || ! "$openssl" verify -CAfile "$tls_dir/ca.pem" "$tls_dir/server.pem" >/dev/null 2>&1 \
+        || [ "$("$openssl" x509 -in "$tls_dir/server.pem" -noout -pubkey 2>/dev/null)" \
+             != "$("$openssl" pkey -in "$tls_dir/server.key" -pubout 2>/dev/null)" ] \
+        || [ "$names_now" != "$(cat "$tls_dir/server-names" 2>/dev/null)" ]; then
+        log "issuing the server certificate for: $(echo "${dns_names[@]}")"
+        cat > "$tls_dir/server.cnf" <<EOF
+[req]
+distinguished_name = dn
+prompt = no
+[dn]
+CN = ${dns_names[0]}
+[v3_leaf]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = serverAuth
+subjectAltName = $san
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+EOF
+        (umask 077 && "$openssl" genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+            -out "$tls_dir/server.key.new" 2>/dev/null)
+        "$openssl" req -new -key "$tls_dir/server.key.new" -config "$tls_dir/server.cnf" \
+            -out "$tls_dir/server.csr"
+        "$openssl" x509 -req -in "$tls_dir/server.csr" -CA "$tls_dir/ca.pem" \
+            -CAkey "$tls_dir/ca.key" -set_serial "0x$("$openssl" rand -hex 16)" -days 365 \
+            -sha256 -extfile "$tls_dir/server.cnf" -extensions v3_leaf \
+            -out "$tls_dir/server.pem.new" 2>/dev/null
+        mv "$tls_dir/server.key.new" "$tls_dir/server.key"
+        mv "$tls_dir/server.pem.new" "$tls_dir/server.pem"
+        printf '%s\n' "$names_now" > "$tls_dir/server-names"
+        rm -f "$tls_dir/server.csr" "$tls_dir/server.cnf"
+    fi
+    chmod 0600 "$tls_dir/ca.key" "$tls_dir/server.key"
+    chmod 0644 "$tls_dir/ca.pem" "$tls_dir/server.pem"
 
-    openssl req -x509 -newkey rsa:2048 \
-        -keyout /tmp/ssl.key -out /tmp/ssl.crt \
-        -days 365 -nodes \
-        -subj "/CN=$DOMAIN" \
-        -addext "subjectAltName=DNS:$DOMAIN,DNS:localhost,IP:127.0.0.1" \
-        2>/dev/null
+    cat "$tls_dir/server.pem" "$tls_dir/ca.pem" > "$GEN_DIR/tls-chain.pem"
+    write_tls_listen "$GEN_DIR/tls-chain.pem" "$tls_dir/server.key"
 
-    chmod 600 /tmp/ssl.key
+    log "local CA certificate: $tls_dir/ca.pem (valid only for: $(echo "${dns_names[@]}"))"
+    log "connect with a name, for example https://localhost:${PROXY_PORT:-8443}; IP addresses are not in the certificate"
+    log "trust it in each client, for example:"
+    log "  copy it out:  docker cp <container>:$tls_dir/ca.pem ./e2ee-proxy-ca.pem"
+    log "  Node clients: NODE_EXTRA_CA_CERTS=./e2ee-proxy-ca.pem"
+    log "  Python:       SSL_CERT_FILE=./e2ee-proxy-ca.pem (or REQUESTS_CA_BUNDLE)"
+    log "  system store: macOS 'security add-trusted-cert', Debian/Ubuntu 'update-ca-certificates',"
+    log "                Windows 'Import-Certificate -FilePath ./e2ee-proxy-ca.pem -CertStoreLocation Cert:\\LocalMachine\\Root'"
+}
 
-    echo ""
-    echo "  Self-signed certificate generated for: $DOMAIN"
-    echo ""
-    echo "  To trust this certificate:"
-    echo ""
-    echo "    # Copy cert out of container:"
-    echo "    docker cp \$(docker ps -qf ancestor=e2ee-proxy):/tmp/ssl.crt ./ssl.crt"
-    echo ""
-    echo "    # macOS:"
-    echo "    sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ssl.crt"
-    echo ""
-    echo "    # Linux (Debian/Ubuntu):"
-    echo "    sudo cp ssl.crt /usr/local/share/ca-certificates/e2ee-proxy.crt && sudo update-ca-certificates"
-    echo ""
-    echo "    # Windows (PowerShell as Admin):"
-    echo "    Import-Certificate -FilePath ssl.crt -CertStoreLocation Cert:\\LocalMachine\\Root"
-    echo ""
+case "$MODE" in
+    tls-cert)
+        [ -r "$TLS_CERT" ] || die "TLS_CERT $TLS_CERT is not readable"
+        [ -r "$TLS_KEY" ] || die "TLS_KEY $TLS_KEY is not readable"
+        log "TLS mode: your certificate ($TLS_CERT)"
+        chain="$TLS_CERT"
+        if [ -n "${TLS_CA:-}" ]; then
+            [ -r "$TLS_CA" ] || die "TLS_CA $TLS_CA is not readable"
+            { cat "$TLS_CERT"; echo; cat "$TLS_CA"; } > "$GEN_DIR/tls-chain.pem"
+            chain="$GEN_DIR/tls-chain.pem"
+        fi
+        write_tls_listen "$chain" "$TLS_KEY"
+        ;;
+    tls-local-ca)
+        log "TLS mode: local CA"
+        local_ca
+        ;;
+    http)
+        port=${PROXY_PORT:-8000}
+        echo "listen $LISTEN_ADDRESS:$port;" > "$GEN_DIR/listen.conf"
+        log "listening on http://$LISTEN_ADDRESS:$port (publish it on the host's loopback only)"
+        ;;
+esac
 
-# --- Mode 3: Embedded (default) ---
-else
-    echo "=== TLS mode: embedded (from native .so) ==="
-fi
+# --- Host allowlist -----------------------------------------------------------
 
-# Generate throwaway dummy cert (OpenResty requires ssl_certificate to point
-# at a real file even when ssl_certificate_by_lua_block overrides it)
-if [ ! -f /tmp/dummy.crt ]; then
-    openssl req -x509 -newkey rsa:2048 -keyout /tmp/dummy.key -out /tmp/dummy.crt \
-        -days 1 -nodes -subj "/CN=dummy" 2>/dev/null
-fi
+{
+    for name in "${NAMES[@]}"; do
+        if is_ipv6 "$name"; then
+            echo "[$name]"
+        else
+            echo "$name"
+        fi
+    done
+} > "$GEN_DIR/hostnames"
+log "accepted Host names: $(tr '\n' ' ' < "$GEN_DIR/hostnames")"
 
-# Determine server_name
-SERVER_NAME="${TLS_DOMAIN:-_}"
+# --- DNS resolvers for the Lua HTTP client --------------------------------------
 
-# Extract resolvers from /etc/resolv.conf for nginx
-RESOLVERS=$(grep -E '^nameserver' /etc/resolv.conf | awk '{print $2}' | tr '\n' ' ')
-if [ -z "$RESOLVERS" ]; then
-    RESOLVERS="8.8.8.8 1.1.1.1"
-fi
-echo "Using DNS resolvers: $RESOLVERS"
+resolvers=""
+while read -r keyword address _; do
+    [ "$keyword" = "nameserver" ] || continue
+    address=${address%%%*}
+    if is_ipv6 "$address"; then
+        resolvers+="[$address] "
+    else
+        resolvers+="$address "
+    fi
+done < /etc/resolv.conf
+[ -n "$resolvers" ] || resolvers="1.1.1.1 8.8.8.8"
+echo "resolver $resolvers valid=60s ipv6=off;" > "$GEN_DIR/resolver.conf"
 
-CONF=/usr/local/openresty/nginx/conf/nginx.conf
-sed -i "s/__RESOLVERS__/$RESOLVERS/" "$CONF"
-sed -i "s/__SERVER_NAME__/$SERVER_NAME/g" "$CONF"
-
-exec /usr/local/openresty/bin/openresty -g "daemon off;"
+exec "$OPENRESTY_BIN" -p "$NGINX_PREFIX/" -c conf/nginx.conf -g "daemon off;"

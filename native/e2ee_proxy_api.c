@@ -3,7 +3,6 @@
  */
 
 #include "e2ee_proxy_api.h"
-#include "embedded_certs.h"
 #include "secure_crypto.h"
 
 /* ML-KEM-768 low-level API (from mlkem/api.h with KYBER_K=3) */
@@ -24,61 +23,12 @@ extern int pqcrystals_kyber768_ref_dec(uint8_t *ss, const uint8_t *ct, const uin
 
 static atomic_int g_initialized = 0;
 
-PROTECT_FULL
 int e2ee_init(void) {
     if (atomic_exchange(&g_initialized, 1) != 0) {
         return 0;
     }
 
     secure_key_init();
-    return 0;
-}
-
-PROTECT_FULL
-int e2ee_get_cert_der(uint8_t *out, size_t *len) {
-    if (!atomic_load(&g_initialized)) return -1;
-    if (*len < EMBEDDED_CERT_LEN) {
-        *len = EMBEDDED_CERT_LEN;
-        return -1;
-    }
-    memcpy(out, EMBEDDED_CERT, EMBEDDED_CERT_LEN);
-    *len = EMBEDDED_CERT_LEN;
-    return 0;
-}
-
-PROTECT_FULL
-int e2ee_get_intermediate_der(uint8_t *out, size_t *len) {
-    if (!atomic_load(&g_initialized)) return -1;
-    if (*len < EMBEDDED_INTERMEDIATE_LEN) {
-        *len = EMBEDDED_INTERMEDIATE_LEN;
-        return -1;
-    }
-    memcpy(out, EMBEDDED_INTERMEDIATE, EMBEDDED_INTERMEDIATE_LEN);
-    *len = EMBEDDED_INTERMEDIATE_LEN;
-    return 0;
-}
-
-PROTECT_FULL
-int e2ee_get_root_der(uint8_t *out, size_t *len) {
-    if (!atomic_load(&g_initialized)) return -1;
-    if (*len < EMBEDDED_ROOT_LEN) {
-        *len = EMBEDDED_ROOT_LEN;
-        return -1;
-    }
-    memcpy(out, EMBEDDED_ROOT, EMBEDDED_ROOT_LEN);
-    *len = EMBEDDED_ROOT_LEN;
-    return 0;
-}
-
-PROTECT_FULL
-int e2ee_get_privkey_der(uint8_t *out, size_t *len) {
-    if (!atomic_load(&g_initialized)) return -1;
-    if (*len < EMBEDDED_PRIVKEY_LEN) {
-        *len = EMBEDDED_PRIVKEY_LEN;
-        return -1;
-    }
-    memcpy(out, EMBEDDED_PRIVKEY, EMBEDDED_PRIVKEY_LEN);
-    *len = EMBEDDED_PRIVKEY_LEN;
     return 0;
 }
 

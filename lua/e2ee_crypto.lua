@@ -16,11 +16,6 @@ cjson.decode_array_with_array_mt(true)
 ffi.cdef[[
     int e2ee_init(void);
 
-    int e2ee_get_cert_der(uint8_t *out, size_t *len);
-    int e2ee_get_intermediate_der(uint8_t *out, size_t *len);
-    int e2ee_get_root_der(uint8_t *out, size_t *len);
-    int e2ee_get_privkey_der(uint8_t *out, size_t *len);
-
     int e2ee_mlkem_keygen(uint8_t *pk, uint8_t *sk);
     int e2ee_mlkem_encapsulate(const uint8_t *pk, uint8_t *ct, uint8_t *ss);
     int e2ee_mlkem_decapsulate(const uint8_t *sk, const uint8_t *ct, uint8_t *ss);
@@ -57,103 +52,13 @@ local INFO_REQ = "e2e-req-v1"
 local INFO_RESP = "e2e-resp-v1"
 local INFO_STREAM = "e2e-stream-v1"
 
--- Reusable buffers (sized for typical use)
-local size_t_buf = ffi.new("size_t[1]")
-
 --- Initialize the library. Call once at startup.
 function _M.init()
     local rc = lib.e2ee_init()
     if rc ~= 0 then
-        return nil, "e2ee_init failed (caller verification or anti-debug)"
+        return nil, "e2ee_init failed"
     end
     return true
-end
-
---- Get leaf certificate (DER bytes as lua string)
-function _M.get_cert_der()
-    local buf = ffi.new("uint8_t[8192]")
-    size_t_buf[0] = 8192
-    if lib.e2ee_get_cert_der(buf, size_t_buf) ~= 0 then
-        return nil, "failed to get cert"
-    end
-    return ffi.string(buf, size_t_buf[0])
-end
-
---- Get intermediate certificate (DER)
-function _M.get_intermediate_der()
-    local buf = ffi.new("uint8_t[8192]")
-    size_t_buf[0] = 8192
-    if lib.e2ee_get_intermediate_der(buf, size_t_buf) ~= 0 then
-        return nil, "failed to get intermediate cert"
-    end
-    return ffi.string(buf, size_t_buf[0])
-end
-
---- Get root certificate (DER)
-function _M.get_root_der()
-    local buf = ffi.new("uint8_t[8192]")
-    size_t_buf[0] = 8192
-    if lib.e2ee_get_root_der(buf, size_t_buf) ~= 0 then
-        return nil, "failed to get root cert"
-    end
-    return ffi.string(buf, size_t_buf[0])
-end
-
---- Get private key (DER)
-function _M.get_privkey_der()
-    local buf = ffi.new("uint8_t[8192]")
-    size_t_buf[0] = 8192
-    if lib.e2ee_get_privkey_der(buf, size_t_buf) ~= 0 then
-        return nil, "failed to get private key"
-    end
-    return ffi.string(buf, size_t_buf[0])
-end
-
---- Convert DER cert to PEM format
-local function der_to_pem(der_bytes, label)
-    label = label or "CERTIFICATE"
-    local b64 = ngx.encode_base64(der_bytes)
-    local lines = {}
-    table.insert(lines, "-----BEGIN " .. label .. "-----")
-    -- Split into 64-char lines
-    for i = 1, #b64, 64 do
-        table.insert(lines, b64:sub(i, i + 63))
-    end
-    table.insert(lines, "-----END " .. label .. "-----")
-    return table.concat(lines, "\n") .. "\n"
-end
-
---- Get full cert chain as concatenated DER (cert + intermediate + root)
---- This format is accepted by ngx.ssl.set_der_cert for chain support
-function _M.get_cert_chain_der()
-    local cert, err = _M.get_cert_der()
-    if not cert then return nil, err end
-
-    local intermediate
-    intermediate, err = _M.get_intermediate_der()
-    if not intermediate then return nil, err end
-
-    local root
-    root, err = _M.get_root_der()
-    if not root then return nil, err end
-
-    return cert .. intermediate .. root
-end
-
---- Get full cert chain as PEM (cert + intermediate + root)
-function _M.get_cert_chain_pem()
-    local cert, err = _M.get_cert_der()
-    if not cert then return nil, err end
-
-    local intermediate
-    intermediate, err = _M.get_intermediate_der()
-    if not intermediate then return nil, err end
-
-    local root
-    root, err = _M.get_root_der()
-    if not root then return nil, err end
-
-    return der_to_pem(cert) .. der_to_pem(intermediate) .. der_to_pem(root)
 end
 
 --- Derive symmetric key using HKDF-SHA256

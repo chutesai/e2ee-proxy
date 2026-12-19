@@ -2,7 +2,7 @@
 Test the Claude Messages API endpoint (/v1/messages) on the E2EE proxy.
 
 Usage:
-    CHUTES_API_KEY=cpk_... python tests/test_claude_api.py
+    CHUTES_API_KEY=cpk_... [E2EE_PROXY_URL=http://127.0.0.1:8000] python tests/test_claude_api.py
 """
 
 import os
@@ -10,7 +10,7 @@ import anthropic
 
 API_KEY = os.environ["CHUTES_API_KEY"]
 MODEL = "deepseek-ai/DeepSeek-V3.1-TEE"
-BASE_URL = "https://e2ee-local-proxy.chutes.dev:8443"
+BASE_URL = os.environ.get("E2EE_PROXY_URL", "http://127.0.0.1:8000")
 
 client = anthropic.Anthropic(
     api_key=API_KEY,
