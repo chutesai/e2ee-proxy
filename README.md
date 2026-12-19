@@ -1,6 +1,6 @@
 # E2EE Local Proxy
 
-An OpenResty-based reverse proxy that provides **end-to-end encryption** for the Chutes AI API. It transparently intercepts OpenAI-compatible requests, encrypts them with post-quantum cryptography (ML-KEM-768 + ChaCha20-Poly1305), and forwards them to GPU instances. Before it encrypts, it checks the instance's hardware attestation: a request is encrypted only to an E2E key that a TDX quote binds and that the bundled verifier (`chutes-attest`) checked (see [Verified E2E keys](#verified-e2e-keys)).
+An OpenResty-based reverse proxy that provides **end-to-end encryption** for the Chutes AI API. It takes OpenAI-compatible requests, encrypts them with post-quantum cryptography (ML-KEM-768 + ChaCha20-Poly1305), and forwards them to GPU instances. Before it encrypts, it checks the instance's hardware attestation: a request is encrypted only to an E2E key that a TDX quote binds and that the bundled verifier (`chutes-attest`) checked (see [Verified E2E keys](#verified-e2e-keys)).
 
 ## Architecture
 
@@ -20,9 +20,9 @@ Client (OpenAI SDK / Anthropic SDK / Claude Code / Codex / ...)
   GPU Instance (decrypts with instance private key)
 ```
 
-The proxy runs locally (or in your infrastructure) and speaks the standard OpenAI API, the Claude Messages API, and the OpenAI Responses API. Clients point at `http://127.0.0.1:8000` instead of `api.chutes.ai`. The proxy handles format translation, key exchange, encryption, nonce management, and streaming decryption transparently.
+The proxy runs locally (or in your infrastructure) and speaks the standard OpenAI API, the Claude Messages API, and the OpenAI Responses API. Clients point at `http://127.0.0.1:8000` instead of `api.chutes.ai`. The proxy handles format translation, key exchange, encryption, nonce management, and streaming decryption.
 
-> **The embedded certificate mode is withdrawn.** Earlier images served a certificate for `e2ee-local-proxy.chutes.dev` whose private key was shipped inside the public image, and a private key distributed that way is not secret. The certificate in those images has expired, but a later certificate for the same name and the same key (serial `B0C2BE15DBC5601D`) stays valid until it is revoked. Do not use that name or `https://e2ee-local-proxy.chutes.dev:8443` any more, and never turn off certificate verification in a client to get past a certificate error: point clients at `http://127.0.0.1:8000`, or at your own HTTPS listener with your own certificate or the local CA (below). Images published before this change (`parachutes/e2ee-proxy:latest` and `:0.0.1`) still contain that mode; do not run them. Build the image from this repository until a new one is published.
+> **This README describes version 0.1.0, which is not published as an image: build it from this repository (see [Building](#building)).** The published `parachutes/e2ee-proxy:latest` and `:0.0.1` are an older image (its `/health` answer has no `posture`). It serves a certificate for `e2ee-local-proxy.chutes.dev` whose private key is inside the image, and a certificate for that name with that key (serial `B0C2BE15DBC5601D`) is valid until it is revoked. Do not run that image, do not use that name, and do not turn off certificate verification in a client: point clients at `http://127.0.0.1:8000`, or at your own HTTPS listener with your own certificate or the local CA (below).
 
 ## Quick Start
 
@@ -40,7 +40,7 @@ client = OpenAI(
     base_url="http://127.0.0.1:8000/v1",
 )
 resp = client.chat.completions.create(
-    model="deepseek-ai/DeepSeek-V3.1-TEE",
+    model="deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE",
     messages=[{"role": "user", "content": "Hello!"}],
 )
 
@@ -51,7 +51,7 @@ client = anthropic.Anthropic(
     base_url="http://127.0.0.1:8000",
 )
 resp = client.messages.create(
-    model="deepseek-ai/DeepSeek-V3.1-TEE",
+    model="deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE",
     max_tokens=128,
     messages=[{"role": "user", "content": "Hello!"}],
 )
@@ -62,7 +62,7 @@ client = OpenAI(
     base_url="http://127.0.0.1:8000/v1",
 )
 resp = client.responses.create(
-    model="deepseek-ai/DeepSeek-V3.1-TEE",
+    model="deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE",
     input="Hello!",
 )
 ```
@@ -78,7 +78,7 @@ Every client below takes a base URL and works with `http://`. Each was run again
 | OpenAI Python SDK | `OpenAI(base_url="http://127.0.0.1:8000/v1")` | `SSL_CERT_FILE=ca.pem` | openai 3.74.1 (chat completions, Responses API) |
 | Anthropic Python SDK | `Anthropic(base_url="http://127.0.0.1:8000")` | `SSL_CERT_FILE=ca.pem` | anthropic 2.23.0 |
 | Claude Code | `ANTHROPIC_BASE_URL=http://127.0.0.1:8000` | `NODE_EXTRA_CA_CERTS=ca.pem` | 2.1.346 (`claude -p`) |
-| Codex | a `[model_providers.<name>]` entry with `base_url = "http://127.0.0.1:8000/v1"` and `wire_api = "responses"` (current Codex no longer accepts `"chat"`) | `SSL_CERT_FILE=ca.pem` | codex-cli 0.179.0 (`codex exec`) |
+| Codex | a `[model_providers.<name>]` entry with `base_url = "http://127.0.0.1:8000/v1"` and `wire_api = "responses"` (Codex accepts only `responses`) | `SSL_CERT_FILE=ca.pem` | codex-cli 0.179.0 (`codex exec`) |
 | LiteLLM | `api_base="http://127.0.0.1:8000/v1"` with an `openai/` model, or `http://127.0.0.1:8000` with an `anthropic/` model | `SSL_CERT_FILE=ca.pem` | litellm 1.114.1 |
 | Open WebUI | OpenAI API connection URL `http://127.0.0.1:8000/v1` (`OPENAI_API_BASE_URL`); in one compose stack `http://e2ee-proxy:8000/v1` with `PROXY_HOSTNAMES=e2ee-proxy` | — | open-webui 0.14.3 (model list, chat) |
 
@@ -107,7 +107,7 @@ The listener mode is selected with environment variables at container start; the
 
 HTTP on port 8000. The container listens on all interfaces of its own network namespace; the `-p 127.0.0.1:8000:8000` above keeps it on the host's loopback interface. With `--network host` there is no such separation: set `PROXY_LISTEN_ADDRESS=127.0.0.1`.
 
-Earlier images listened on ports 443 and 80; a `-p 8443:443` mapping now reaches nothing. Use `-p 127.0.0.1:8000:8000`, or `-p 127.0.0.1:8443:8443` for the TLS modes.
+The proxy listens on port 8000 (plain HTTP) or 8443 (the TLS modes): map `-p 127.0.0.1:8000:8000`, or `-p 127.0.0.1:8443:8443`.
 
 ### 2. Your own certificate
 
@@ -140,7 +140,7 @@ docker cp <container>:/data/tls/ca.pem ./e2ee-proxy-ca.pem
 - Trust `ca.pem` in each client (table above) or in the system store: macOS `security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain e2ee-proxy-ca.pem`, Debian/Ubuntu `cp e2ee-proxy-ca.pem /usr/local/share/ca-certificates/e2ee-proxy.crt && update-ca-certificates`, Windows `Import-Certificate -FilePath e2ee-proxy-ca.pem -CertStoreLocation Cert:\LocalMachine\Root`.
 - The certificates have the fields that Python 3.13's strict verification (`VERIFY_X509_STRICT`) requires.
 
-`TLS_SELF_SIGNED=true` selects this mode for one more release and prints a deprecation line; `TLS_DOMAIN` is added to `PROXY_HOSTNAMES` the same way.
+`TLS_SELF_SIGNED=true` (deprecated) selects this mode and prints a deprecation line; `TLS_DOMAIN` (deprecated) is added to `PROXY_HOSTNAMES`.
 
 ### Local access
 
@@ -162,7 +162,7 @@ docker cp <container>:/data/tls/ca.pem ./e2ee-proxy-ca.pem
 | `E2EE_DATA_DIR` | Directory for the local CA | `/data` |
 | `E2EE_RUN_DIR` | The pid file and OpenResty's temporary files (in the image the generated configuration is always in `/run/e2ee-proxy/generated`) | `/run/e2ee-proxy` |
 | `ALLOW_NON_CONFIDENTIAL` | Deprecated: `true` allows models that are not listed as confidential, with unverified keys | `false` |
-| `E2EE_ALLOW_UNVERIFIED_KEYS` | `true` encrypts to E2E keys **without** attestation (not recommended) | `false` |
+| `E2EE_ALLOW_UNVERIFIED_KEYS` | `true` encrypts to E2E keys without attestation (not recommended) | `false` |
 | `E2EE_VERIFIER_SOCKET` | Use another verifier's socket instead of the bundled one | *(bundled)* |
 | `CHUTES_EVIDENCE_BASE` | Where the verifier fetches attestation evidence (`https://` only) | `CHUTES_API_BASE` |
 | `E2EE_MEASUREMENTS` | The verifier's measurement source: `live` (the API's published list) or a file | `live` |
@@ -186,9 +186,20 @@ The image is built from this repository and pinned downloads, on the official Op
 
 - `native/libe2ee.c` is the cryptographic core: ML-KEM-768 from the vendored [mlkem-native](https://github.com/pq-code-package/mlkem-native) (`native/third_party/mlkem-native`, see `VENDORED` there), and HKDF-SHA256, ChaCha20-Poly1305 and SHA-256 from OpenSSL. Its known-answer tests run during the build.
 - [lua-resty-http](https://github.com/ledgetech/lua-resty-http) is vendored in `third_party/`.
-- The attestation verifier, chutes-attest, is installed with its own Python (uv, pinned by digest) from `verifier/requirements.txt`, where every package, chutes-attest's source archive included, is pinned by hash.
+- The attestation verifier, chutes-attest 0.12.0, is installed with its own Python (uv, pinned by digest) from `verifier/requirements.txt`: released wheels only, every one pinned by hash, none built.
 
-The image carries no certificate or key. Without Docker: `make -C native` builds `native/libe2ee.so`; point the proxy at it with `E2EE_NATIVE_LIB`.
+The image carries no certificate or key, and its `org.opencontainers.image.version` label and `/health` name its version. Without Docker: `make -C native` builds `native/libe2ee.so`; point the proxy at it with `E2EE_NATIVE_LIB`.
+
+### Releasing (maintainers)
+
+`.github/workflows/release.yml` publishes `parachutes/e2ee-proxy:<version>`, and `:latest` for the highest version, from a tag `v<version>` on a commit of `main`. It runs CI on the tagged commit, builds the image twice, publishes it only when both builds are identical, never replaces a published version with other bytes, stops on any registry error other than "manifest unknown", and checks that the published digest is the built one.
+
+It needs, in the repository's settings:
+
+- an environment `release` with required reviewers, whose deployments are limited to tags `v*`, holding the secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (a Docker Hub access token with write access to `parachutes/e2ee-proxy`); the secrets exist only in that environment;
+- a tag ruleset for `v*` that lets only the maintainers create, update or delete those tags.
+
+To release: on `main`, commit the version in `Dockerfile` (`ARG VERSION`), a `## <version>` heading in `CHANGELOG.md` and the README's note at the top; push the tag `v<version>` on that commit; approve the `release` deployment.
 
 ## Tests
 
@@ -207,7 +218,7 @@ CI (`.github/workflows/ci.yml`) runs the C tests normally and under ASan/UBSan, 
 - **Verified keys.** `tests/verify` runs the proxy against the chutes-attest verifier's socket server with scripted verdicts (`tests/sidecar/scripted_sidecar.py`; `SIDECAR_PYTHON` names a Python with chutes-attest installed, for example from `verifier/requirements.txt`), and `tests/verify/verifier_runtime.lua` checks the verifier client, its caches and the instance choice under `resty`.
 - **Posture.** `tests/posture` checks `/health`, `X-E2EE-Key`, the pin file (`E2EE_PINS`), the verifier settings the entrypoint passes, and a start in which no directory of the installation is writable.
 - **Translation.** `tests/translate` runs `/v1/messages` and `/v1/responses` through the proxy (parallel tool calls, cut tool calls, stop reasons, instance errors, request mapping, an 80,000-space answer) and `tests/translate/translate_unit.lua` checks the translators under `resty`.
-- **Streams.** `tests/stream` checks cut, repeated and relay-injected stream content, the completion rule, the usage rules for all three APIs, the buffered mode, answers that do not open and sealed error details; `tests/stream/stream_unit.lua` checks the event rules and the buffered-mode synthesis (tool calls, reasoning) under `resty`.
+- **Streams.** `tests/stream` checks cut and repeated stream content, relay lines outside the sealed stream, the completion rule, the usage rules for all three APIs, the buffered mode, answers that do not open and sealed error details; `tests/stream/stream_unit.lua` checks the event rules and the buffered-mode synthesis (tool calls, reasoning) under `resty`.
 - **Proxy.** `tests/proxy` runs the proxy against `tests/stub/stub_chutes.py`, a local stand-in for the Chutes API and its E2E v1 instances: requests and streams end to end, the model list passthrough, model and chute-UUID resolution, instance affinity, logs, and the checks on request paths, body types and what the API sends (ids, nonces, sizes).
 
 ## Verified E2E keys
@@ -222,18 +233,16 @@ For each listed instance the proxy is about to use, the verifier checks the evid
 - that NVIDIA's attestation service vouches for the GPUs (`E2EE_GPU_ATTESTATION=nras`);
 - for VM images from 1.6.0, that the quote also binds the chute, its launch configuration and image (`E2EE_REQUIRE_WORKLOAD_BINDING=true` refuses older images).
 
-### What a pass proves, and what comes from the API
+### Choosing what a pass rests on
 
-A pass proves that a genuine Intel TDX guest, running a VM image whose measurements are on the measurement list, holds the E2E key the request is encrypted to (and that NVIDIA vouches for its GPUs). That protects prompts against the network and the instance's host. Against the API itself, a pass rests on inputs the API serves:
+A pass shows that a genuine Intel TDX guest, running a VM image whose measurements are on the measurement list, holds the E2E key the request is encrypted to, and that NVIDIA vouches for its GPUs. By default it relies on the API for the inputs below; pin them to rely on your own values:
 
-| Input | Served by | What you can set instead |
+| Input | Default | Pin it with |
 |---|---|---|
-| The measurement list (which VM images are accepted) | the API, with `E2EE_MEASUREMENTS=live` (the default) | `E2EE_MEASUREMENTS=/path` to a list you reviewed; `/health` reports its sha256 |
-| The model name → chute map | the API's model list (`/v1/models`), not signed | `E2EE_PINS`: your own model → chute map ([Pinning models](#pinning-models-e2ee_pins)) |
-| Which chute and image an instance runs | bound by the quote only for VM images from 1.6.0; an older image's quote binds no workload, so a pass for it **does not identify the chute**: the API could present another chute's instance | `E2EE_REQUIRE_WORKLOAD_BINDING=true` (refuses such instances); image digests in `E2EE_PINS` |
-| The image digest a chute version should run | the API (`/chutes/image_digests`), with `E2EE_PIN_IMAGE_DIGESTS=true` | image digests in `E2EE_PINS` |
-
-A pass does not prove which code the chute's image runs. Stream content is protected as described in [Streams](#streams); the length of every sealed chunk, and so of each streamed token, is visible to the relay and the network (`E2EE_STREAM_MODE=buffered` hides the per-token lengths; the total length still shows).
+| The measurement list (which VM images are accepted) | the API's list (`E2EE_MEASUREMENTS=live`) | `E2EE_MEASUREMENTS=/path` to a list you reviewed; `/health` reports its sha256 |
+| The model name → chute map | the API's model list (`/v1/models`) | `E2EE_PINS`: your own model → chute map ([Pinning models](#pinning-models-e2ee_pins)) |
+| Which chute an instance runs | named by the quote for VM images from 1.6.0; for older VM images, a pass does not identify the chute (see [Security model](#security-model)) | `E2EE_REQUIRE_WORKLOAD_BINDING=true`: only instances whose quote names the chute |
+| The image an instance runs | not checked; with `E2EE_PIN_IMAGE_DIGESTS=true`, the API's digest list (`/chutes/image_digests`) | image digests in `E2EE_PINS` |
 
 ### Pinning models (`E2EE_PINS`)
 
@@ -241,7 +250,7 @@ A pass does not prove which code the chute's image runs. Stream content is prote
 
 ```json
 {"models": {
-  "deepseek-ai/DeepSeek-V3.1-TEE": {
+  "deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE": {
     "chute_id": "<chute UUID>",
     "image_digests": ["sha256:<64 lowercase hex>"]
   }
@@ -249,7 +258,7 @@ A pass does not prove which code the chute's image runs. Stream content is prote
 ```
 
 - Only the models in the file are served (others get `404`); a chute UUID given as the model must be one of the pinned chutes. The verifier is asked about the pinned chute.
-- `image_digests` (optional): an instance is used only when the verifier reports that its quote binds one of these images. That needs a bound quote (VM image 1.6.0 or later) and a verifier that reports the attested image (`workload.image_digest` in its answer). The chutes-attest version bundled now does not report it, so with it every instance of a chute pinned with digests is refused (`model_attestation_failed`, logged as `image_unreported`); pin `chute_id` alone until a verifier release reports the image. A chute pinned by several models must list the same digests in each, and digests cannot be combined with `E2EE_ALLOW_UNVERIFIED_KEYS=true` (the start stops).
+- `image_digests` (optional): an instance is used only when the verifier's answer names the image its quote binds (`workload.image_digest`, for this chute) and it is one of these. VM images from 1.6.0 bind it; any other instance of that chute is refused (`model_attestation_failed`, logged as `image_unreported`, `workload_chute` or `image_not_pinned`). A chute pinned by several models must list the same digests in each, and digests cannot be combined with `E2EE_ALLOW_UNVERIFIED_KEYS=true` (the start stops).
 - The file is read once at start; a file that does not parse, or has unknown fields, stops the start. `/health` reports its sha256.
 
 `E2EE_PIN_IMAGE_DIGESTS=true` is the other way to check images: the verifier compares the attested image with the digest the API's `/chutes/image_digests` lists for the instance's chute version. That list is served by the API, like the model list.
@@ -259,31 +268,40 @@ How the proxy uses the answers:
 - Only TDX instances are verified; others are refused.
 - A pass holds until its `valid_until`, which the proxy caps at 15 minutes, and only for the same key, chute, launch configuration and version; the proxy re-checks it immediately before it encrypts. A refusal is asked again after 5 seconds (the bundled verifier keeps it for a minute).
 - Requests go only to verified instances, with [instance affinity](#instance-affinity). The verifier is asked about the instances a request could use, in order, and the first that passes is used; an instance that is not verified is never encrypted to. After a verifier timeout the request asks about no further instances.
-- When no listed instance is verified the request is answered `503` with type `model_attestation_failed`, or `model_attestation_unavailable` when the verifier could not decide (evidence, collateral or NVIDIA's answer missing, or a timeout). The message never carries the verifier's reasons; the proxy's log names the code. A listing shorter than the API's sample of five is answered from until its nonces expire; a full sample is listed again at most every 5 seconds.
+- When no listed instance is verified the request is answered `503` with type `model_attestation_failed`, or `model_attestation_unavailable` when the verifier could not decide (evidence, collateral or NVIDIA's answer missing, or a timeout). When this machine's clock is behind NVIDIA's attestation service, the message says so: set the system clock (for example with NTP). The message carries no other verifier text; the proxy's log names the verifier's code for each instance, and, for a pass, the GPUs NVIDIA's verdict covers (for example `GPUs attested 1 of 8` for a pod on one GPU of a shared VM). A listing shorter than the API's sample of five is answered from until its nonces expire; a full sample is listed again at most every 5 seconds.
 - Without a verifier (the bundled one missing and `E2EE_VERIFIER_SOCKET` unset), every E2EE request is refused before any API call (with `ALLOW_NON_CONFIDENTIAL=true` the model list is fetched first).
 
 The bundled verifier needs outbound HTTPS to the evidence origin (`CHUTES_EVIDENCE_BASE`, which receives your API key for per-instance evidence), Intel's PCS (`api.trustedservices.intel.com`, `certificates.trustedservices.intel.com`) and NVIDIA's attestation service (`nras.attestation.nvidia.com`). `CHUTES_EVIDENCE_BASE`, `E2EE_MEASUREMENTS`, `E2EE_GPU_ATTESTATION`, `E2EE_REQUIRE_WORKLOAD_BINDING` and `E2EE_PIN_IMAGE_DIGESTS` configure the bundled verifier and are ignored when `E2EE_VERIFIER_SOCKET` names another one. A measurements file must be readable by the `e2ee-verifier` user.
 
-**Unverified keys.** `E2EE_ALLOW_UNVERIFIED_KEYS=true` turns verification off: the API's listing alone decides which key a request is encrypted to, as before this check existed. The proxy warns at start and on every request.
+**Unverified keys.** `E2EE_ALLOW_UNVERIFIED_KEYS=true` turns verification off: the API's listing alone decides which key a request is encrypted to. The proxy warns at start and on every request.
 
-**Models that are not confidential.** Only models with `confidential_compute: true` in `/v1/models` (typically suffixed with `-TEE`) are served. A chute UUID given as the model is looked up in the same list by its `chute_id` and checked the same way; an unknown UUID is refused. If the model list cannot be fetched and no copy from the last hour is cached, the request fails with `502` and the fetch error. `ALLOW_NON_CONFIDENTIAL=true` still lets models through that are not listed as confidential; such an instance cannot be attested, so this now means unverified keys for those models only (with a warning per request). The API's model list then decides which models get unverified keys: a model it does not mark confidential, or a chute UUID it does not list, is sent without verification. It is deprecated and will be removed.
+**Models that are not confidential.** Only models with `confidential_compute: true` in `/v1/models` are served. A chute UUID given as the model is looked up in the same list by its `chute_id` and checked the same way; an unknown UUID is refused. If the model list cannot be fetched and no copy from the last hour is cached, the request fails with `502` and the fetch error. `ALLOW_NON_CONFIDENTIAL=true` (deprecated) also serves the models that are not listed as confidential, and chute UUIDs the model list does not name, with unverified keys and a warning per request; the API's model list then decides which models get unverified keys.
+
+## Security model
+
+- **Sealed and verified.** The request body is sealed to the instance's E2E key, and the answer, streamed or whole, to a key made for that one request. By default (posture `verify` on `/health`) the proxy encrypts only to a key the verifier vouches for; `E2EE_ALLOW_UNVERIFIED_KEYS=true` turns that off for every model, and `ALLOW_NON_CONFIDENTIAL=true` for the models the model list does not mark confidential and the chute UUIDs it does not name. The Chutes API, which relays requests and answers, and the network see neither.
+- **What the relay controls under E2E v1:**
+  - which path and which instance a sealed request goes to: the request blob binds neither;
+  - how many times a request runs: instances keep no replay cache, and the API's single-use nonce is the only replay check, so the API can make an instance run a request more than once (each answer is sealed to that request's one-time key);
+  - the HTTP status of an answer: it is not authenticated;
+  - in stream mode (`E2EE_STREAM_MODE=stream`, the default), which sealed chunks inside a choice arrive and in what order, and the size of each chunk, so of each streamed token. With `E2EE_STREAM_MODE=buffered` the answer is sealed as one piece: a dropped or reordered part makes it fail to open, and only its total size shows.
+- **What a pass rests on.** A pass proves that a TDX guest running a VM image on the measurement list holds the key. A pass does not prove which code the chute's image runs. With image digests in `E2EE_PINS`, the instance's quote binds an image you listed; with `E2EE_PIN_IMAGE_DIGESTS=true`, an image the API lists for the chute's version; with neither, the image is not checked.
+- **VM images before 1.6.0.** Their quotes bind no workload, so a pass for such an instance does not identify the chute: the API could present another chute's instance as this chute's. `E2EE_REQUIRE_WORKLOAD_BINDING=true` refuses them, so every instance used has a quote that names the chute.
 
 ## Streams
 
 The relay passes the instance's sealed stream on line by line. The proxy uses only the two kinds of line the E2E protocol defines (`e2e_init`, then `e2e` chunks); any other line the relay sends (plaintext usage, error text) is not authenticated, so it is ignored and never reaches the client. The proxy also:
 
 - refuses a chunk before the stream's start, a second start, a chunk that does not open, and a chunk it has already seen;
-- ends the client's stream with `data: [DONE]` only when every choice (`n`) has had a `finish_reason`. A stream that breaks off before that, or whose sealed `[DONE]` comes first, ends with an error event (`e2e_stream_incomplete`) and no `[DONE]`, so a connection that drops mid-answer is not taken for a complete answer. On `/v1/messages` and `/v1/responses` it is an `error` event, without the closing events. (Chunks dropped by the relay in the middle of a choice are not detected; see below.);
+- ends the client's stream with `data: [DONE]` only when every choice (`n`) has had a `finish_reason`. A stream that breaks off before that, or whose sealed `[DONE]` comes first, ends with an error event (`e2e_stream_incomplete`) and no `[DONE]`, so a connection that drops mid-answer is not taken for a complete answer. On `/v1/messages` and `/v1/responses` it is an `error` event, without the closing events;
 - sends usage as the client asked: Chutes instances add usage to every chunk, so the proxy removes it from chunks with `choices`, keeps the final usage chunk only with `stream_options.include_usage`, and keeps per-chunk usage only with both `include_usage` and `continuous_usage_stats`. The usage member is removed from the event's text; every other byte is sent as the instance wrote it. `/v1/messages` and `/v1/responses` report usage in their own events, as those APIs do;
 - closes the stream from the instance when the client goes away.
 
-`E2EE_STREAM_MODE=buffered` asks the instance for a complete answer (one sealed blob; only the request's `stream` and `stream_options` members change) and makes the stream from it in the proxy: the whole answer is authenticated as one piece. The cost: nothing reaches the client until the answer is complete, and the whole generation must finish within the proxy's 5-minute read timeout.
+`E2EE_STREAM_MODE=buffered` asks the instance for a complete answer (one sealed blob; only the request's `stream` and `stream_options` members change) and makes the stream from it in the proxy. Use it for answers whose every part matters, such as tool calls an agent runs: the whole answer is sealed as one piece, so no part of it can be dropped or reordered unnoticed, and the relay sees only its total size instead of each streamed chunk's. Nothing reaches the client until the answer is complete, and the whole generation must finish within the proxy's 5-minute read timeout.
 
 A non-streaming answer that does not open under the request's key is answered `502` (`e2e_decrypt_failed`), never passed on. An instance's error detail that is sealed to the request (base64 in `{"detail": ...}`) is opened and returned (`upstream_error`). Any other error answer becomes the proxy's own JSON error: `{"error": {"type": "upstream_error", "status": <the API's status>, "message": <the API's text, at most 4 KiB>}}` with the API's status, as `application/json`. The API's bytes and content type are never passed on as they are, and every answer carries `X-Content-Type-Options: nosniff`. nginx's own errors (a malformed request, a URI or headers over nginx's limits, a body over 10 MiB) are JSON errors too.
 
 **Limits on what the API sends.** The proxy reads at most 16 MiB of the model list, 1 MiB of an instance listing, 64 MiB of a non-streaming answer and 64 KiB of an error answer. A model list entry whose `chute_id` is not a UUID, and a listing entry whose `instance_id` is not a UUID, are not used; nonces must be short tokens (letters, digits, `_`, `-`, `.`). In a stream, relay lines that carry nothing sealed are limited (1,024 plus four per sealed chunk, 16 MiB in all), and five minutes without a sealed line ends the stream with an error. Relay text in the log is escaped.
-
-**What E2E v1 does not protect.** Each sealed chunk's length is visible to the relay and the network, so the length of every streamed token is too (the buffered mode sends one sealed answer). The request blob does not bind the path or the instance, the instance keeps no replay cache (the API's single-use nonce is the only replay check, so the API could make an instance run a request twice; the answer is still sealed to that request's one-time key), the HTTP status is not authenticated, and stream chunks carry no sequence number, so a chunk dropped or reordered in the middle of a stream is not detected (the buffered mode avoids streams). A later protocol version closes these.
 
 ## Instance affinity
 
@@ -295,6 +313,7 @@ Requests for a model stay on the instance they used last, so the instance's pref
 
 | Field | Meaning |
 |---|---|
+| `version` | the proxy's version (`null` when it runs outside the image) |
 | `posture` | `verify` (only attested E2E keys), `unverified` (`E2EE_ALLOW_UNVERIFIED_KEYS=true`) or `refuse` (no verifier) |
 | `non_confidential_models` | `refused`, or `unverified` with `ALLOW_NON_CONFIDENTIAL=true` |
 | `verifier` | `kind` (`bundled` or `configured`), `reachable`, and the verifier's own settings: `chutes_attest` (its version), `profile`, `measurements` (`live` or `file:<name>`), `measurements_sha256` (the bundled verifier's measurement file; `null` for `live`), `gpu`, `require_workload_binding`, `pin_image_digests`, `evidence_base`; `null` without a verifier |
@@ -322,7 +341,7 @@ docker run --rm --read-only --tmpfs /run --tmpfs /tmp --security-opt no-new-priv
 
 ## API Endpoints
 
-The proxy exposes multiple API formats — requests to `/v1/messages` and `/v1/responses` are translated to chat completions before encryption:
+The proxy serves three API formats; requests to `/v1/messages` and `/v1/responses` are translated to chat completions before encryption:
 
 | Endpoint | Behavior |
 |----------|----------|
@@ -343,7 +362,7 @@ All other paths return 404.
 
 - **Tool calls.** A tool call's input (`/v1/messages`) or arguments (`/v1/responses`) is the instance's JSON text, unchanged (`{}` when it sent none). A tool call without an id or name, or whose arguments are not a JSON object (for example cut off by the token limit), is an error: `502` for a complete answer, an `error` event in a stream. Arguments must be exactly JSON (RFC 8259, UTF-8): text that only a lenient parser reads (a raw control character inside a string, `1.`, `NaN`) is an error too, so a client never runs a tool with arguments the model did not write. In a stream, each content block or output item (thinking, text, each tool call) has its own index, the open one is closed before the next starts, and a tool call is closed only once its arguments are a complete JSON object.
 - **How an answer ended.** `/v1/messages`: `stop` is `end_turn` (`tool_use` with tool calls), `length` is `max_tokens`, `tool_calls` is `tool_use`, `content_filter` is `refusal`. `/v1/responses`: `length` and `content_filter` end with `response.incomplete` (status `incomplete`, with the reason), the others with `response.completed`. Any other `finish_reason` (`abort`, `error`), a stream with no finish reason, and an error object from the instance end with an `error` event (`502` for a complete answer).
-- **Requests.** `tool_choice` is mapped (`/v1/messages`: `auto`, `any`, `none`, `tool`, `disable_parallel_tool_use`; `/v1/responses`: `auto`, `required`, `none`, a function). `/v1/responses` input items may be typed or the short form `{"role", "content"}`; `input_image` parts become image parts, `text.format` becomes `response_format` and `reasoning.effort` becomes `reasoning_effort`. Images in `/v1/messages` tool results go into the user message after the tool messages (tool messages carry text only). A `tool_choice`, input item, content block or part, `text.format`, `previous_response_id` or `conversation` that cannot be mapped is answered `400`, never dropped. Two things are left out on purpose: tools other than `function` tools in `/v1/responses`, and redacted thinking blocks in `/v1/messages` history.
+- **Requests.** `tool_choice` is mapped (`/v1/messages`: `auto`, `any`, `none`, `tool`, `disable_parallel_tool_use`; `/v1/responses`: `auto`, `required`, `none`, a function). `/v1/responses` input items may be typed or the short form `{"role", "content"}`; `input_image` parts become image parts, `text.format` becomes `response_format` and `reasoning.effort` becomes `reasoning_effort`. Images in `/v1/messages` tool results go into the user message after the tool messages (tool messages carry text only). A `tool_choice`, input item, content block or part, `text.format`, `previous_response_id` or `conversation` that cannot be mapped is answered `400`. `/v1/responses` passes on `function` tools only, and redacted thinking blocks in `/v1/messages` history are left out.
 
 ## E2EE Protocol
 

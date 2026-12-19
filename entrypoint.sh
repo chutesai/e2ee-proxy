@@ -82,7 +82,7 @@ for name in "${hostnames[@]}"; do
     add_name "$name"
 done
 if [ -n "${TLS_DOMAIN:-}" ]; then
-    log "TLS_DOMAIN is deprecated and will be removed; add the name to PROXY_HOSTNAMES instead."
+    log "TLS_DOMAIN is deprecated: add the name to PROXY_HOSTNAMES instead."
     add_name "$TLS_DOMAIN"
 fi
 
@@ -98,7 +98,7 @@ fi
 # --- Listener mode ------------------------------------------------------------
 
 if [ "${TLS_SELF_SIGNED:-}" = "true" ]; then
-    log "TLS_SELF_SIGNED is deprecated and will be removed; it now selects TLS_LOCAL_CA=true."
+    log "TLS_SELF_SIGNED is deprecated: it selects TLS_LOCAL_CA=true."
     TLS_LOCAL_CA=true
 fi
 
@@ -343,15 +343,15 @@ for switch in E2EE_ALLOW_UNVERIFIED_KEYS E2EE_REQUIRE_WORKLOAD_BINDING E2EE_PIN_
     esac
 done
 if [ "${ALLOW_NON_CONFIDENTIAL:-false}" = "true" ]; then
-    log "ALLOW_NON_CONFIDENTIAL is deprecated and will be removed: it now means unverified E2E keys for models that are not listed as confidential."
+    log "ALLOW_NON_CONFIDENTIAL is deprecated: it serves the models that are not listed as confidential, and chute UUIDs the model list does not name, with unverified E2E keys."
 fi
 if [ -n "${E2EE_PINS:-}" ]; then
     [ -r "$E2EE_PINS" ] || die "E2EE_PINS $E2EE_PINS is not readable"
-    log "model pins: $E2EE_PINS (only the pinned models are served; image digests need a verifier that reports the attested image)"
+    log "model pins: $E2EE_PINS (only the pinned models are served; image digests need instances whose quote binds the image: VM image 1.6.0 or later)"
 fi
 
 if [ "${E2EE_ALLOW_UNVERIFIED_KEYS:-false}" = "true" ]; then
-    log "WARNING: E2EE_ALLOW_UNVERIFIED_KEYS=true: E2E keys are used WITHOUT attestation."
+    log "WARNING: E2EE_ALLOW_UNVERIFIED_KEYS=true: E2E keys are used without attestation."
 elif [ -n "${E2EE_VERIFIER_SOCKET:-}" ]; then
     log "attestation verifier: $E2EE_VERIFIER_SOCKET"
     export E2EE_VERIFIER_KIND=configured

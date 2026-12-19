@@ -103,8 +103,8 @@ def test_default_names_are_accepted(proxy_factory, host):
     assert status == 200
 
 
-@pytest.mark.parametrize("host", ["attacker.example", "e2ee-local-proxy.chutes.dev",
-                                  "127.0.0.1.attacker.example", "localhost.attacker.example"])
+@pytest.mark.parametrize("host", ["other.example", "e2ee-local-proxy.chutes.dev",
+                                  "127.0.0.1.other.example", "localhost.other.example"])
 def test_other_names_are_refused(proxy_factory, host):
     proxy = proxy_factory().start()
     for path, method in (("/health", "GET"), ("/v1/chat/completions", "POST"),
@@ -138,7 +138,7 @@ def test_repeated_origin_header_is_not_allowed(proxy_factory):
     conn.putrequest("GET", "/health", skip_host=True)
     conn.putheader("Host", "localhost")
     conn.putheader("Origin", "http://localhost:3000")
-    conn.putheader("Origin", "http://attacker.example")
+    conn.putheader("Origin", "http://other.example")
     conn.endheaders()
     response = conn.getresponse()
     response.read()
@@ -177,7 +177,7 @@ def test_cors_allow_list(proxy_factory):
     assert status == 200 and headers["access-control-allow-origin"] == "http://localhost:3000"
     status, headers, _ = http_get(
         proxy.port, "/v1/chat/completions",
-        {"Host": "localhost", "Origin": "http://attacker.example",
+        {"Host": "localhost", "Origin": "http://other.example",
          "Access-Control-Request-Method": "POST"}, "OPTIONS")
     assert status == 403 and "access-control-allow-origin" not in headers
 

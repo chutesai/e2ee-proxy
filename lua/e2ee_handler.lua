@@ -1,11 +1,10 @@
 --
--- e2ee_handler.lua - Main nginx request handler
+-- e2ee_handler.lua - the request handler for /v1/* and /v1/models
 --
--- Transparently intercepts OpenAI-compatible requests, encrypts them
--- using the E2EE protocol, sends to api.chutes.ai, and decrypts responses.
---
--- Handles both streaming (SSE) and non-streaming responses.
--- Exposes reusable core functions for other format handlers.
+-- Takes OpenAI-compatible requests, encrypts them with the E2E v1 envelope,
+-- sends them to the API's /e2e/invoke and decrypts the answers, streaming and
+-- non-streaming. e2ee_round_trip() is shared with the Messages and Responses
+-- handlers.
 --
 
 local crypto = require("e2ee_crypto")
@@ -173,7 +172,6 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, s
                      message = "no attestation verifier is configured (E2EE_VERIFIER_SOCKET)"}
     end
 
-    -- Resolve model -> chute_id
     local chute_id, status, confidential
     chute_id, err, status, confidential = discovery.resolve_chute_id(model, api_key)
     if not chute_id then
@@ -183,7 +181,7 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, s
     -- Only keys the attestation verifier vouches for are used, unless an escape is set.
     local mode = verifier.mode(confidential)
     if mode == "unverified" then
-        ngx.log(ngx.WARN, "encrypting to an UNVERIFIED E2E key for chute ", chute_id,
+        ngx.log(ngx.WARN, "encrypting to an unverified E2E key for chute ", chute_id,
                 " (E2EE_ALLOW_UNVERIFIED_KEYS or ALLOW_NON_CONFIDENTIAL is set)")
     end
 
@@ -222,7 +220,6 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, s
         -- The answer's X-E2EE-Key header (lua/e2ee_local_access.lua).
         ngx.ctx.e2ee_key = mode == "verify" and "attested" or "unverified"
 
-        -- Build encrypted request
         local blob, kind
         blob, response_sk, err, kind = crypto.build_e2ee_request(instance.e2e_pubkey, body_json)
         if not blob then
@@ -240,7 +237,6 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, s
             goto continue
         end
 
-        -- Connect to upstream
         httpc = http.new()
         httpc:set_timeouts(5000, 30000, 300000)
 
@@ -265,7 +261,6 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, s
                 end
             end
 
-            -- Send request
             res, err = httpc:request({
                 method = "POST",
                 path = path,
@@ -474,7 +469,6 @@ function _M.handle()
         return _M.send_error(400, "unsupported characters in the request path")
     end
 
-    -- Read request body
     ngx.req.read_body()
     local body = ngx.req.get_body_data()
     if not body then
@@ -519,7 +513,6 @@ function _M.handle()
         ngx.header.content_type = "application/json"
         ngx.print(decrypted)
     else
-        -- Set up streaming headers
         ngx.header.content_type = "text/event-stream"
         ngx.header.cache_control = "no-cache"
         ngx.header["X-Accel-Buffering"] = "no"

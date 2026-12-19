@@ -15,7 +15,6 @@ local resp_fmt = require("responses_format")
 local _M = {}
 
 function _M.handle()
-    -- Read request body
     ngx.req.read_body()
     local body = ngx.req.get_body_data()
     if not body then

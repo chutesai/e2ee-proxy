@@ -31,7 +31,7 @@ re-read on every request:
     {"bad_nonces": true}       list a nonce with CR/LF in it before the real ones
 
     {"truncate_after": N}      end the stream after N sealed chunks, with no final chunk
-    {"inject_plain": [line]}   add these plaintext SSE lines after the first sealed chunk
+    {"plain_lines": [line]}    add these plaintext SSE lines after the first sealed chunk
     {"duplicate_chunk": N}     send sealed chunk N twice
     {"drop_chunks": [N, ...]}  do not send these sealed chunks
     {"status": S, "body": B}   answer /e2e/invoke with status S and body B
@@ -388,7 +388,7 @@ class Handler(BaseHTTPRequestHandler):
                 write(line)
             sent += 1
             if index == 0:
-                for plain in behaviour.get("inject_plain", []):
+                for plain in behaviour.get("plain_lines", []):
                     write(f"{plain}{newline}{newline}".encode())
         write(b"")
 

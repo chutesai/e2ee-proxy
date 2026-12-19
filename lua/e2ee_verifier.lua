@@ -24,8 +24,13 @@
 --                 per request
 --
 -- Image pins (E2EE_PINS with image_digests for the chute): a pass counts only
--- when the answer's layout is "bound" and its workload.image_digest is one of
--- the pinned digests (codes image_unreported, image_not_pinned otherwise).
+-- when the answer's layout is "bound" and its workload (what the quote binds)
+-- names this chute and one of the pinned digests (codes image_unreported: no
+-- bound image, workload_chute: another chute's, image_not_pinned: another
+-- image).
+--
+-- A pass is logged with the GPUs NVIDIA's verdict covers ("gpu" in the answer:
+-- attested of the measurement row's count).
 --
 
 local http = require("resty.http")
@@ -44,9 +49,10 @@ local HEALTH_RETRY_SECONDS = 10
 local MAX_ENTRIES = 2048
 local MAX_ANSWER_BYTES = 1024 * 1024
 
--- The codes the verifier answers with; "unavailable" and "timeout" mean that no
--- decision was made (anything not "ok" is not verified).
-local UNDECIDED = { unavailable = true, timeout = true }
+-- The codes the verifier answers with; "unavailable", "timeout" and "clock" (this
+-- machine's clock is behind NVIDIA's attestation service) mean that no decision
+-- was made (anything not "ok" is not verified).
+local UNDECIDED = { unavailable = true, timeout = true, clock = true }
 
 local function setting(name)
     local value = os.getenv(name)
@@ -68,6 +74,7 @@ local cache_size = 0
 local wait_seconds = nil
 local health_checked_at = -math.huge
 local unreported_logged = false
+local clock_logged_at = -math.huge
 
 -- The verifier's /v1/health, for the proxy's /health: an answer is kept
 -- HEALTH_CACHE_SECONDS, a failure HEALTH_FAILURE_SECONDS.
@@ -276,20 +283,31 @@ function _M.verify(chute_id, inst, api_key)
         end
         local pinned = pins.image_digests(chute_id)
         if verified and pinned then
+            -- The answer's workload is what the quote binds; null for a quote that
+            -- binds none (VM images before 1.6.0). The layout is checked too, for a
+            -- verifier (E2EE_VERIFIER_SOCKET) that reports a workload with an
+            -- unbound layout.
             local workload = type(doc.workload) == "table" and doc.workload or nil
             local digest = workload and workload.image_digest
             if doc.layout ~= "bound" or type(digest) ~= "string" then
                 verified, code = false, "image_unreported"
                 if not unreported_logged then
                     unreported_logged = true
-                    ngx.log(ngx.WARN, "the attestation verifier did not report a bound image ",
-                            "for an instance of a chute with pinned image digests (E2EE_PINS): ",
-                            "such instances are not used. Image pins need a bound quote (VM ",
-                            "image 1.6.0 or later) and a verifier that reports the attested image")
+                    ngx.log(ngx.WARN, "an instance of a chute with pinned image digests ",
+                            "(E2EE_PINS) has no attested image (a VM image before 1.6.0 binds ",
+                            "none): such instances are not used")
                 end
+            elseif workload.chute_id ~= chute_id then
+                verified, code = false, "workload_chute"
             elseif not pinned[digest] then
                 verified, code = false, "image_not_pinned"
             end
+        end
+        if code == "clock" and ngx.now() - clock_logged_at >= 60 then
+            clock_logged_at = ngx.now()
+            ngx.log(ngx.WARN, "this machine's clock is behind NVIDIA's attestation service: ",
+                    "set the system clock (for example with NTP); until then no instance ",
+                    "with GPUs can be verified")
         end
     else
         ngx.log(ngx.WARN, "attestation verifier: ", err)
@@ -317,6 +335,12 @@ function _M.verify(chute_id, inst, api_key)
     if not verified then
         ngx.log(ngx.NOTICE, "instance ", inst.instance_id, " of chute ", chute_id,
                 " is not verified: ", code)
+    else
+        local gpu = type(doc.gpu) == "table" and doc.gpu or nil
+        local attested, of = gpu and tonumber(gpu.attested), gpu and tonumber(gpu.of)
+        ngx.log(ngx.NOTICE, "instance ", inst.instance_id, " of chute ", chute_id,
+                " is verified",
+                attested and of and (": GPUs attested " .. attested .. " of " .. of) or "")
     end
     return verified, code
 end
@@ -328,7 +352,7 @@ function _M.recheck(chute_id, inst)
     return hit ~= nil and hit.verified == true
 end
 
---- True for codes that made no decision (unavailable, timeout).
+--- True for codes that made no decision (unavailable, timeout, clock).
 function _M.undecided(code)
     return UNDECIDED[code] == true
 end

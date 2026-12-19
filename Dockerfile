@@ -8,9 +8,8 @@
 # that OpenResty bundles, and its known-answer tests run during the build.
 # lua-resty-http is vendored (third_party/). The attestation verifier
 # (chutes-attest) is installed with its own Python (uv, which checks the
-# Python download's hash) from verifier/requirements.txt, every package and the
-# build backend (verifier/build-constraints.txt) pinned by hash; it runs beside
-# OpenResty (entrypoint.sh). The bundled Python packages' license texts are in
+# Python download's hash) from verifier/requirements.txt: released wheels only,
+# every one pinned by hash, none built; it runs beside OpenResty (entrypoint.sh). The bundled Python packages' license texts are in
 # their dist-info directories under /opt/chutes-attest.
 # The image carries no certificate or private key. By default the proxy
 # listens with plain HTTP on port 8000; publish it on the host's loopback
@@ -67,12 +66,11 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/python \
     UV_LINK_MODE=copy \
     UV_COMPILE_BYTECODE=0 \
     PYTHONDONTWRITEBYTECODE=1
-COPY verifier/requirements.txt verifier/build-constraints.txt /build/verifier/
+COPY verifier/requirements.txt /build/verifier/
 RUN uv python install "${VERIFIER_PYTHON}" \
     && uv venv --python "${VERIFIER_PYTHON}" /opt/chutes-attest \
     && uv pip install --python /opt/chutes-attest/bin/python --require-hashes --no-deps \
-        --build-constraint /build/verifier/build-constraints.txt \
-        -r /build/verifier/requirements.txt \
+        --no-build -r /build/verifier/requirements.txt \
     && /opt/chutes-attest/bin/chutes-attest e2e-verifier --help > /dev/null \
     && rm -f /opt/python/.lock
 
@@ -81,7 +79,11 @@ RUN uv python install "${VERIFIER_PYTHON}" \
 # ---------------------------------------------------------------------------
 FROM ${OPENRESTY_IMAGE}
 
+# The proxy's version: the image label, and "version" on /health.
+ARG VERSION=0.1.0
+ENV E2EE_PROXY_VERSION=${VERSION}
 LABEL org.opencontainers.image.title="e2ee-proxy" \
+      org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.source="https://github.com/chutesai/e2ee-proxy" \
       org.opencontainers.image.licenses="MIT AND (Apache-2.0 OR ISC OR MIT) AND BSD-2-Clause AND LicenseRef-PolyForm-Shield-1.0.0" \
       org.opencontainers.image.description="E2EE local proxy for the Chutes API; bundles chutes-attest (PolyForm Shield 1.0.0) as its attestation verifier"

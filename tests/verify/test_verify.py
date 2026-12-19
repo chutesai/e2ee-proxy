@@ -107,8 +107,8 @@ def test_the_escape_uses_unverified_keys_with_a_warning(stack):
     assert post(proxy, chat("x"))[0] == 200
     assert post(proxy, chat("y"))[0] == 200
     log = proxy.output()
-    assert "E2EE_ALLOW_UNVERIFIED_KEYS=true: E2E keys are used WITHOUT attestation" in log
-    assert log.count("encrypting to an UNVERIFIED E2E key") == 2
+    assert "E2EE_ALLOW_UNVERIFIED_KEYS=true: E2E keys are used without attestation" in log
+    assert log.count("encrypting to an unverified E2E key") == 2
 
 
 def test_allow_non_confidential_is_folded_into_the_escape_for_plain_models_only(stack):

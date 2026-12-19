@@ -369,14 +369,16 @@ end
 
 --- Take a nonce of the first candidate whose key may be used (verified, unless
 -- the posture is "unverified").
--- @return instance_info, nonce; or nil, "refresh"; or nil, "refused", any
---         undecided verifier answer, the listing
+-- @return instance_info, nonce; or nil, "refresh"; or nil, "refused", whether
+--         an answer made no decision ("clock" when one was the clock code),
+--         the listing
 local function take_nonce(key, chute_id, api_key, mode, fresh)
     local list, listing = candidates(key, chute_id, fresh)
     if not list then
         return nil, "refresh"
     end
     local undecided = false
+    local clock = false
     for _, inst in ipairs(list) do
         local usable, code, cached = true, "ok", false
         if mode == "verify" then
@@ -398,8 +400,11 @@ local function take_nonce(key, chute_id, api_key, mode, fresh)
         if verifier.undecided(code) then
             undecided = true
         end
+        if code == "clock" then
+            clock = true
+        end
     end
-    return nil, "refused", undecided, listing
+    return nil, "refused", clock and "clock" or undecided, listing
 end
 
 --- Invalidate the cached listing of a chute for this API key.
@@ -433,6 +438,12 @@ function _M.release_instance(chute_id, instance_id)
 end
 
 local function refusal(chute_id, undecided)
+    if undecided == "clock" then
+        return "the attestation of the instances of chute " .. chute_id
+            .. " could not be checked because this machine's clock is behind NVIDIA's "
+            .. "attestation service; set the system clock and try again",
+            "model_attestation_unavailable"
+    end
     if undecided then
         return "the attestation of the instances of chute " .. chute_id
             .. " could not be checked; try again", "model_attestation_unavailable"

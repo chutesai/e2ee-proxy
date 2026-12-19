@@ -143,14 +143,14 @@ def test_a_repeated_chunk_is_refused(stack):
 
 
 def test_relay_plaintext_never_reaches_the_client(stack):
-    stub, proxy = stack(inject_plain=[
+    stub, proxy = stack(plain_lines=[
         'data: {"usage": {"prompt_tokens": 999, "completion_tokens": 999}}',
-        'data: {"e2e_error": "injected error text"}',
-        'data: {"choices": [{"delta": {"content": "INJECTED"}}]}',
+        'data: {"e2e_error": "relay error text"}',
+        'data: {"choices": [{"delta": {"content": "UNSEALED"}}]}',
         ": a comment",
     ])
     status, text = post(proxy, chat(stream=True))
-    assert "999" not in text and "injected" not in text.lower()
+    assert "999" not in text and "relay error" not in text and "UNSEALED" not in text
     assert content(events(text)) == "echo: hello world" and events(text)[-1] == "[DONE]"
     assert "ignored 4 plaintext relay lines" in proxy.output()  # three data lines, one comment
 
@@ -247,11 +247,11 @@ def test_a_bad_stream_mode_stops_the_start(tmp_path):
     ("/v1/responses", {"model": MODEL, "input": "x", "stream": True}),
 ])
 def test_a_relay_success_other_than_200_is_never_passed_on(stack, path, body):
-    forged = {"object": "chat.completion", "choices": [{"index": 0, "finish_reason": "stop",
-              "message": {"role": "assistant", "content": "FORGED"}}]}
-    stub, proxy = stack(status=201, body=forged)
+    unsealed = {"object": "chat.completion", "choices": [{"index": 0, "finish_reason": "stop",
+              "message": {"role": "assistant", "content": "UNSEALED"}}]}
+    stub, proxy = stack(status=201, body=unsealed)
     status, text = post(proxy, body, path)
-    assert status == 502 and "FORGED" not in text and "unexpected upstream status 201" in text
+    assert status == 502 and "UNSEALED" not in text and "unexpected upstream status 201" in text
 
 
 def test_a_sealed_error_detail_on_a_stream_request(stack):
@@ -402,7 +402,7 @@ def test_a_stream_whose_choice_chunks_were_all_dropped_is_incomplete(stack):
 
 def test_relay_error_text_is_logged_escaped(stack):
     second = "2026/12/19 00:00:00 [notice] 1#1: SECOND LINE"
-    stub, proxy = stack(inject_plain=['data: ' + json.dumps({"e2e_error": "x\n" + second})])
+    stub, proxy = stack(plain_lines=['data: ' + json.dumps({"e2e_error": "x\n" + second})])
     status, text = post(proxy, chat(stream=True))
     assert events(text)[-1] == "[DONE]"
     log = proxy.output()
@@ -411,7 +411,7 @@ def test_relay_error_text_is_logged_escaped(stack):
 
 
 def test_too_many_relay_lines_end_the_stream(stack):
-    stub, proxy = stack(inject_plain=[": keep-alive"] * 1200)
+    stub, proxy = stack(plain_lines=[": keep-alive"] * 1200)
     evs = events(post(proxy, chat(stream=True))[1])
     assert "[DONE]" not in evs and evs[-1]["error"]["type"] == "e2e_stream_error"
     assert "too many relay lines" in evs[-1]["error"]["message"]

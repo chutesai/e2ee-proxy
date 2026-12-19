@@ -30,13 +30,14 @@ for _ in $(seq 60); do
     sleep 1
 done
 health=$(curl -fsS -H "Host: localhost" "http://127.0.0.1:$PORT/health")
-jq -e '.status == "ok" and .posture == "verify" and .verifier.kind == "bundled"
+jq -e '.status == "ok" and (.version | test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
+       and .posture == "verify" and .verifier.kind == "bundled"
        and .verifier.reachable == true and (.verifier.chutes_attest | type) == "string"
        and .verifier.measurements == "live" and .pins == null' <<< "$health" > /dev/null \
     || { echo "FAIL: /health: $health"; exit 1; }
 echo "ok   health and posture over plain HTTP, read-only root filesystem"
 
-status=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: attacker.example" "http://127.0.0.1:$PORT/health")
+status=$(curl -s -o /dev/null -w '%{http_code}' -H "Host: other.example" "http://127.0.0.1:$PORT/health")
 [ "$status" = 403 ]
 echo "ok   a foreign Host is refused"
 

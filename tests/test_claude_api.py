@@ -9,7 +9,7 @@ import os
 import anthropic
 
 API_KEY = os.environ["CHUTES_API_KEY"]
-MODEL = "deepseek-ai/DeepSeek-V3.1-TEE"
+MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE"
 BASE_URL = os.environ.get("E2EE_PROXY_URL", "http://127.0.0.1:8000")
 
 client = anthropic.Anthropic(
