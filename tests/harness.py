@@ -134,12 +134,31 @@ class Proxy:
         (nginx / "logs").mkdir(exist_ok=True)
         shutil.copy(REPO / "conf" / "nginx.conf", nginx / "conf" / "nginx.conf")
         lua = root / "openresty" / "lua"
-        if not lua.exists():
-            lua.symlink_to(REPO / "lua")
         site = root / "openresty" / "site" / "lualib"
-        if not site.exists():
-            site.mkdir(parents=True)
-            (site / "resty").symlink_to(REPO / "third_party" / "lua-resty-http" / "lib" / "resty")
+        native_lib = NATIVE_LIB
+        if os.geteuid() == 0:
+            # As root the workers run as nobody, as in the image: they get their own
+            # readable copies (the checkout and pytest's directories may not be).
+            if not lua.exists():
+                shutil.copytree(REPO / "lua", lua)
+                shutil.copytree(REPO / "third_party" / "lua-resty-http" / "lib" / "resty",
+                                site / "resty")
+            if Path(NATIVE_LIB).exists():
+                native_lib = str(root / "openresty" / "lib" / "libe2ee.so")
+                (root / "openresty" / "lib").mkdir(exist_ok=True)
+                shutil.copy(NATIVE_LIB, native_lib)
+            path = root
+            while path != path.parent:
+                path.chmod(path.stat().st_mode | 0o055)
+                if path == Path("/tmp") or path.parent == Path("/tmp"):
+                    break
+                path = path.parent
+        else:
+            if not lua.exists():
+                lua.symlink_to(REPO / "lua")
+            if not site.exists():
+                site.mkdir(parents=True)
+                (site / "resty").symlink_to(REPO / "third_party" / "lua-resty-http" / "lib" / "resty")
         self.data = root / "data"
         self.log_path = root / "proxy.log"
         self.env = {
@@ -147,7 +166,7 @@ class Proxy:
             "OPENRESTY_BIN": OPENRESTY_BIN or "openresty",
             "NGINX_PREFIX": str(nginx),
             "E2EE_DATA_DIR": str(self.data),
-            "E2EE_NATIVE_LIB": NATIVE_LIB,
+            "E2EE_NATIVE_LIB": native_lib,
             "PROXY_LISTEN_ADDRESS": "127.0.0.1",
             "PROXY_PORT": str(self.port),
             **env,
@@ -166,6 +185,15 @@ class Proxy:
                 raise AssertionError("proxy started although it should have refused") from None
             return self
         wait_for_port(self.port, self.process, "proxy", self.output)
+        if Path(self.env["E2EE_NATIVE_LIB"]).exists():
+            # With the library present, a worker that failed to load the Lua modules or
+            # the library is a broken setup, not a passing test.
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and "e2ee proxy library initialized" not in self.output():
+                for marker in ("init_worker_by_lua error", "e2ee_init failed"):
+                    if marker in self.output():
+                        raise AssertionError(f"worker start failed:\n{self.output()}")
+                time.sleep(0.05)
         return self
 
     @property

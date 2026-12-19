@@ -197,6 +197,8 @@ OPENRESTY_BIN=/usr/local/openresty/bin/openresty SIDECAR_PYTHON=/path/to/python-
     python3.13 -m pytest tests
 ```
 
+CI (`.github/workflows/ci.yml`) runs the C tests normally and under ASan/UBSan, every Python and Lua suite with OpenResty 1.31.9.1 and the verifier's hash-locked packages (no skips allowed), the listener tests as root, and builds the image twice without cache to check that both builds are identical, then smoke-tests it (`tests/image/smoke.sh`).
+
 - **Crypto.** The C tests check ML-KEM-768 against derandomized known answers from an independent FIPS 203 implementation, ChaCha20-Poly1305 and HKDF against the RFC 8439 and RFC 5869 vectors, and the failure paths (changed tag or additional data, key checks, gzip bounds). The Python tests run ML-KEM and the AEAD both ways against `pqcrypto` and `cryptography`, and the v1 envelope both ways between the Lua module and a reference of the instance side. `tests/crypto/make_vectors.py` regenerates the fixed vectors.
 - **Listener.** The listener tests start `entrypoint.sh` with a local OpenResty and check the listener modes, the Host allowlist, CORS, that the TLS key is read only at start, and that the local CA's certificate passes Python 3.13's strict verification.
 - **Verified keys.** `tests/verify` runs the proxy against the chutes-attest verifier's socket server with scripted verdicts (`tests/sidecar/scripted_sidecar.py`; `SIDECAR_PYTHON` names a Python with chutes-attest installed, for example from `verifier/requirements.txt`), and `tests/verify/verifier_runtime.lua` checks the verifier client, its caches and the instance choice under `resty`.
