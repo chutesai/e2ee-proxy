@@ -203,7 +203,7 @@ CI (`.github/workflows/ci.yml`) runs the C tests normally and under ASan/UBSan, 
 - **Listener.** The listener tests start `entrypoint.sh` with a local OpenResty and check the listener modes, the Host allowlist, CORS, that the TLS key is read only at start, and that the local CA's certificate passes Python 3.13's strict verification.
 - **Verified keys.** `tests/verify` runs the proxy against the chutes-attest verifier's socket server with scripted verdicts (`tests/sidecar/scripted_sidecar.py`; `SIDECAR_PYTHON` names a Python with chutes-attest installed, for example from `verifier/requirements.txt`), and `tests/verify/verifier_runtime.lua` checks the verifier client, its caches and the instance choice under `resty`.
 - **Streams.** `tests/stream` checks cut, repeated and relay-injected stream content, the completion rule, the usage rules for all three APIs, the buffered mode, answers that do not open and sealed error details; `tests/stream/stream_unit.lua` checks the event rules and the buffered-mode synthesis (tool calls, reasoning) under `resty`.
-- **Proxy.** `tests/proxy` runs the proxy against `tests/stub/stub_chutes.py`, a local stand-in for the Chutes API and its E2E v1 instances: requests and streams end to end, the model list passthrough, model and chute-UUID resolution, instance affinity, and logs.
+- **Proxy.** `tests/proxy` runs the proxy against `tests/stub/stub_chutes.py`, a local stand-in for the Chutes API and its E2E v1 instances: requests and streams end to end, the model list passthrough, model and chute-UUID resolution, instance affinity, logs, and the checks on request paths, body types and what the API sends (ids, nonces, sizes).
 
 ## Verified E2E keys
 
@@ -238,13 +238,15 @@ The bundled verifier needs outbound HTTPS to the evidence origin (`CHUTES_EVIDEN
 The relay passes the instance's sealed stream on line by line. The proxy uses only the two kinds of line the E2E protocol defines (`e2e_init`, then `e2e` chunks); any other line the relay sends (plaintext usage, error text) is not authenticated, so it is ignored and never reaches the client. The proxy also:
 
 - refuses a chunk before the stream's start, a second start, a chunk that does not open, and a chunk it has already seen;
-- ends the client's stream with `data: [DONE]` only after the instance's sealed `[DONE]`, or after every choice (`n`) has had a `finish_reason`. A stream that breaks off before that ends with an error event (`e2e_stream_incomplete`) and no `[DONE]`, so a connection that drops mid-answer is not taken for a complete answer. On `/v1/messages` and `/v1/responses` it is an `error` event, without the closing events. (Chunks dropped by the relay before a forwarded sealed `[DONE]` are not detected; see below.);
+- ends the client's stream with `data: [DONE]` only when every choice (`n`) has had a `finish_reason`. A stream that breaks off before that, or whose sealed `[DONE]` comes first, ends with an error event (`e2e_stream_incomplete`) and no `[DONE]`, so a connection that drops mid-answer is not taken for a complete answer. On `/v1/messages` and `/v1/responses` it is an `error` event, without the closing events. (Chunks dropped by the relay in the middle of a choice are not detected; see below.);
 - sends usage as the client asked: Chutes instances add usage to every chunk, so the proxy removes it from chunks with `choices`, keeps the final usage chunk only with `stream_options.include_usage`, and keeps per-chunk usage only with both `include_usage` and `continuous_usage_stats`. The usage member is removed from the event's text; every other byte is sent as the instance wrote it. `/v1/messages` and `/v1/responses` report usage in their own events, as those APIs do;
 - closes the stream from the instance when the client goes away.
 
 `E2EE_STREAM_MODE=buffered` asks the instance for a complete answer (one sealed blob; only the request's `stream` and `stream_options` members change) and makes the stream from it in the proxy: the whole answer is authenticated as one piece. The cost: nothing reaches the client until the answer is complete, and the whole generation must finish within the proxy's 5-minute read timeout.
 
-A non-streaming answer that does not open under the request's key is answered `502` (`e2e_decrypt_failed`), never passed on. An instance's error detail that is sealed to the request (base64 in `{"detail": ...}`) is opened and returned (`upstream_error`); other error answers are passed on as the API sent them.
+A non-streaming answer that does not open under the request's key is answered `502` (`e2e_decrypt_failed`), never passed on. An instance's error detail that is sealed to the request (base64 in `{"detail": ...}`) is opened and returned (`upstream_error`). Any other error answer becomes the proxy's own JSON error: `{"error": {"type": "upstream_error", "status": <the API's status>, "message": <the API's text, at most 4 KiB>}}` with the API's status, as `application/json`. The API's bytes and content type are never passed on as they are, and every answer carries `X-Content-Type-Options: nosniff`. nginx's own errors (a malformed request, a URI or headers over nginx's limits, a body over 10 MiB) are JSON errors too.
+
+**Limits on what the API sends.** The proxy reads at most 16 MiB of the model list, 1 MiB of an instance listing, 64 MiB of a non-streaming answer and 64 KiB of an error answer. A model list entry whose `chute_id` is not a UUID, and a listing entry whose `instance_id` is not a UUID, are not used; nonces must be short tokens (letters, digits, `_`, `-`, `.`). In a stream, relay lines that carry nothing sealed are limited (1,024 plus four per sealed chunk, 16 MiB in all), and five minutes without a sealed line ends the stream with an error. Relay text in the log is escaped.
 
 **What E2E v1 does not protect.** The request blob does not bind the path or the instance, the instance keeps no replay cache (the API's single-use nonce is the only replay check, so the API could make an instance run a request twice; the answer is still sealed to that request's one-time key), the HTTP status is not authenticated, and stream chunks carry no sequence number, so a chunk dropped or reordered in the middle of a stream is not detected (the buffered mode avoids streams). A later protocol version closes these.
 
@@ -259,12 +261,12 @@ The proxy exposes multiple API formats — requests to `/v1/messages` and `/v1/r
 | Endpoint | Behavior |
 |----------|----------|
 | `GET /health` | Returns `{"status":"ok"}` |
-| `GET /v1/models` | Passthrough to `CHUTES_MODELS_BASE` (no E2EE) |
+| `GET /v1/models` | Passthrough to `CHUTES_MODELS_BASE` (no E2EE); an error answer becomes the proxy's JSON error |
 | `POST /v1/chat/completions` | E2EE encrypted |
 | `POST /v1/messages` | E2EE encrypted (Claude Messages API format, translated to chat completions) |
 | `POST /v1/responses` | E2EE encrypted (OpenAI Responses API format, translated to chat completions) |
 | `POST /v1/completions` | E2EE encrypted |
-| `POST /v1/*` | E2EE encrypted (any v1 path) |
+| `POST /v1/*` | E2EE encrypted (any v1 path made of letters, digits, `/`, `_`, `.` and `-`; other paths are refused with `400`) |
 | `OPTIONS *` | CORS preflight: `204` for an origin in `CORS_ALLOW_ORIGINS`, else `403` |
 
 All other paths return 404.

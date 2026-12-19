@@ -155,11 +155,12 @@ def test_relay_plaintext_never_reaches_the_client(stack):
     assert "ignored 4 plaintext relay lines" in proxy.output()  # three data lines, one comment
 
 
-def test_the_finish_reason_or_the_sealed_done_completes_a_stream(stack):
+def test_only_finished_choices_complete_a_stream(stack):
     stub, proxy = stack(no_done=True)
     assert events(post(proxy, chat(stream=True))[1])[-1] == "[DONE]"
-    stub.behave(no_finish=True)
-    assert events(post(proxy, chat(stream=True))[1])[-1] == "[DONE]"
+    stub.behave(no_finish=True)  # the sealed [DONE] comes, the finish_reason does not
+    last = events(post(proxy, chat(stream=True))[1])[-1]
+    assert last["error"]["type"] == "e2e_stream_incomplete"
     stub.behave(no_finish=True, no_done=True)
     last = events(post(proxy, chat(stream=True))[1])[-1]
     assert last["error"]["type"] == "e2e_stream_incomplete"
@@ -290,15 +291,127 @@ def test_a_sealed_error_detail_is_opened(stack):
     assert "context length exceeded" in error["message"]
 
 
-def test_a_base64_detail_that_does_not_open_is_passed_on(stack):
+def test_a_base64_detail_that_does_not_open_is_the_relays_text(stack):
     import base64
     detail = base64.b64encode(os.urandom(1500)).decode()
     stub, proxy = stack(status=400, body={"detail": detail})
     status, text = post(proxy, chat())
-    assert status == 400 and json.loads(text) == {"detail": detail}
+    error = json.loads(text)["error"]
+    assert status == 400 and error["type"] == "upstream_error" and error["status"] == 400
+    assert json.loads(error["message"]) == {"detail": detail}
 
 
-def test_an_unsealed_error_is_passed_on(stack):
+def test_an_unsealed_error_is_wrapped(stack):
     stub, proxy = stack(status=400, body={"detail": "Please use stream=True"})
     status, text = post(proxy, chat())
-    assert status == 400 and json.loads(text) == {"detail": "Please use stream=True"}
+    error = json.loads(text)["error"]
+    assert status == 400 and error["type"] == "upstream_error" and error["status"] == 400
+    assert json.loads(error["message"]) == {"detail": "Please use stream=True"}
+
+
+def raw_post(proxy, body, path="/v1/chat/completions"):
+    request = urllib.request.Request(
+        proxy.url + path, data=json.dumps(body).encode(), method="POST",
+        headers={"Authorization": f"Bearer {KEY}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, dict(response.headers), response.read().decode()
+    except urllib.error.HTTPError as error:
+        return error.code, dict(error.headers), error.read().decode()
+
+
+UNSEALED_COMPLETION = json.dumps({"object": "chat.completion", "choices": [
+    {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "UNSEALED"}}]})
+UNSEALED_STREAM = ('data: {"choices":[{"index":0,"delta":{"content":"UNSEALED"},'
+                 '"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+
+
+@pytest.mark.parametrize("status,content_type,raw", [
+    (400, "application/json", UNSEALED_COMPLETION),
+    (429, "text/event-stream", UNSEALED_STREAM),
+    (400, "text/html", "<html><script>alert(1)</script></html>"),
+    (500, "text/plain", "\u00e9 caf\u00e9 \udcff"),
+])
+@pytest.mark.parametrize("path,body", [
+    ("/v1/chat/completions", chat()),
+    ("/v1/chat/completions", chat(stream=True)),
+    ("/v1/messages", {"model": MODEL, "max_tokens": 8, "messages": [{"role": "user", "content": "x"}]}),
+    ("/v1/responses", {"model": MODEL, "input": "x", "stream": True}),
+])
+def test_relay_error_bytes_are_never_passed_on(stack, status, content_type, raw, path, body):
+    stub, proxy = stack(status=status, content_type=content_type, raw_body=raw)
+    got, headers, text = raw_post(proxy, body, path)
+    assert got == status
+    assert headers["Content-Type"] == "application/json"
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    document = json.loads(text)  # one JSON document, not the relay's bytes
+    error = document["error"]
+    assert error["type"] == "upstream_error" and error["status"] == status
+    assert "choices" not in document and "data: " not in text.split('"message"')[0]
+    if path == "/v1/messages":
+        assert document["type"] == "error"
+    if status == 500:
+        assert error["message"] == "\u00e9 caf\u00e9 \ufffd"  # an invalid byte is replaced
+
+
+def test_a_long_relay_error_is_cut(stack):
+    stub, proxy = stack(status=500, raw_body="x" * 200000, content_type="text/plain")
+    status, text = post(proxy, chat())
+    error = json.loads(text)["error"]
+    assert status == 500 and error["message"] == "x" * 4096
+
+
+def test_a_forbidden_answer_is_wrapped(stack):
+    stub, proxy = stack(status=403, body={"detail": "Chute access denied"})
+    status, text = post(proxy, chat())
+    error = json.loads(text)["error"]
+    assert status == 403 and error["type"] == "upstream_error"
+    assert "Chute access denied" in error["message"]
+
+
+# --- n > 1 ------------------------------------------------------------------------------------
+
+
+def test_n2_complete_stream(stack):
+    stub, proxy = stack()
+    evs = events(post(proxy, chat(stream=True, n=2))[1])
+    assert evs[-1] == "[DONE]"
+    indexes = {c["index"] for e in evs if isinstance(e, dict) for c in e.get("choices") or []}
+    assert indexes == {0, 1}
+
+
+def test_n2_stream_cut_before_the_second_choice_opens_is_incomplete(stack):
+    # Choice 0: the role chunk, three words and its finish; the cut comes before any chunk
+    # of choice 1.
+    stub, proxy = stack(truncate_after=5, no_done=True)
+    evs = events(post(proxy, chat(stream=True, n=2))[1])
+    assert content(evs) == "echo: hello world"
+    assert "[DONE]" not in evs and evs[-1]["error"]["type"] == "e2e_stream_incomplete"
+
+
+def test_a_stream_whose_choice_chunks_were_all_dropped_is_incomplete(stack):
+    # Role, three words and the finish of the only choice are not sent; the usage chunk and
+    # the sealed [DONE] are.
+    stub, proxy = stack(drop_chunks=[0, 1, 2, 3, 4])
+    evs = events(post(proxy, chat(stream=True))[1])
+    assert "[DONE]" not in evs and evs[-1]["error"]["type"] == "e2e_stream_incomplete"
+
+
+# --- relay lines that carry nothing sealed --------------------------------------------------------
+
+
+def test_relay_error_text_is_logged_escaped(stack):
+    second = "2026/12/19 00:00:00 [notice] 1#1: SECOND LINE"
+    stub, proxy = stack(inject_plain=['data: ' + json.dumps({"e2e_error": "x\n" + second})])
+    status, text = post(proxy, chat(stream=True))
+    assert events(text)[-1] == "[DONE]"
+    log = proxy.output()
+    assert "relay stream error text: x\\x0a2026/12/19" in log
+    assert not any(line.startswith(second) for line in log.splitlines())
+
+
+def test_too_many_relay_lines_end_the_stream(stack):
+    stub, proxy = stack(inject_plain=[": keep-alive"] * 1200)
+    evs = events(post(proxy, chat(stream=True))[1])
+    assert "[DONE]" not in evs and evs[-1]["error"]["type"] == "e2e_stream_error"
+    assert "too many relay lines" in evs[-1]["error"]["message"]

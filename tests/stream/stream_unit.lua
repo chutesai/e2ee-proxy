@@ -42,7 +42,13 @@ local _
 _, ended = run({ "data: " .. chunk })
 check("no finish and no [DONE]: incomplete", ended == "e2e_stream_incomplete")
 _, ended = run({ "data: " .. chunk, "data: [DONE]" })
-check("a sealed [DONE] completes", ended == "done")
+check("a sealed [DONE] before the finish_reason is incomplete", ended == "e2e_stream_incomplete", ended)
+_, ended = run({ "data: " .. chunk, "data: " .. finish, "data: [DONE]" })
+check("a sealed [DONE] after the finish_reason completes", ended == "done", ended)
+_, ended = run({ 'data: {"object":"other"}', "data: [DONE]" })
+check("without n, a sealed [DONE] completes a stream without choices", ended == "done", ended)
+_, ended = run({ "data: " .. usage, "data: [DONE]" }, { n = 1 })
+check("with n, a sealed [DONE] before any choice is incomplete", ended == "e2e_stream_incomplete", ended)
 _, ended = run({ "data: " .. finish })
 check("a finish_reason completes", ended == "done")
 out = run({ "event: x", ": comment", "data: " .. finish })
@@ -67,6 +73,9 @@ _, ended = run({ "data: " .. c0, "data: " .. c1, "data: " .. f0, "data: " .. f1 
 check("n=2: both finished is complete", ended == "done", ended)
 _, ended = run({ "data: " .. c0, "data: " .. f0 }, { n = 2 })
 check("n=2: a choice never seen is incomplete", ended == "e2e_stream_incomplete", ended)
+_, ended = run({ "data: " .. c0, "data: " .. f0, "data: [DONE]" }, { n = 2 })
+check("n=2: a sealed [DONE] without the second choice is incomplete",
+      ended == "e2e_stream_incomplete", ended)
 
 -- Gone client: no more events, no end.
 local sent, ends = 0, 0
