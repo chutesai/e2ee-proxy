@@ -219,6 +219,9 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, s
             goto continue
         end
 
+        -- The answer's X-E2EE-Key header (lua/e2ee_local_access.lua).
+        ngx.ctx.e2ee_key = mode == "verify" and "attested" or "unverified"
+
         -- Build encrypted request
         local blob, kind
         blob, response_sk, err, kind = crypto.build_e2ee_request(instance.e2e_pubkey, body_json)

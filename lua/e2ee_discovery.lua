@@ -1,7 +1,8 @@
 --
 -- e2ee_discovery.lua - Model resolution, instance choice and nonce management
 --
---   resolve_chute_id(model, api_key)   -> chute_id   (a name or a chute UUID)
+--   resolve_chute_id(model, api_key)   -> chute_id   (a name or a chute UUID; the
+--                                         pin file decides when E2EE_PINS is set)
 --   get_nonce(chute_id, api_key)        -> instance_info, nonce
 --   release_instance(chute_id, id)      -> stop preferring an instance
 --
@@ -30,6 +31,7 @@ local config = require("e2ee_config")
 local verifier = require("e2ee_verifier")
 local upstream = require("e2ee_http")
 local text = require("e2ee_text")
+local pins = require("e2ee_pins")
 
 local _M = {}
 
@@ -162,6 +164,16 @@ local MISS_REFRESH_SECONDS = 10
 local last_miss_refresh = 0
 
 function _M.resolve_chute_id(model, api_key)
+    -- With a pin file (E2EE_PINS) the file decides, and the API's model list is
+    -- not asked.
+    if pins.enabled() then
+        local pinned = pins.lookup(model)
+        if not pinned then
+            return nil, "model '" .. model .. "' is not in the pin file (E2EE_PINS)", 404
+        end
+        return pinned.chute_id, nil, nil, true
+    end
+
     local map, err = get_model_map(api_key)
     if not map then
         return nil, "failed to resolve model '" .. model .. "': " .. (err or "unknown"), 502

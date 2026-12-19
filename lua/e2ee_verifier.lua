@@ -23,10 +23,15 @@
 --                 confidential: keys are used without attestation, with a WARN
 --                 per request
 --
+-- Image pins (E2EE_PINS with image_digests for the chute): a pass counts only
+-- when the answer's layout is "bound" and its workload.image_digest is one of
+-- the pinned digests (codes image_unreported, image_not_pinned otherwise).
+--
 
 local http = require("resty.http")
 local cjson = require("cjson.safe")
 local upstream = require("e2ee_http")
+local pins = require("e2ee_pins")
 
 local _M = {}
 
@@ -62,6 +67,14 @@ local cache_size = 0
 
 local wait_seconds = nil
 local health_checked_at = -math.huge
+local unreported_logged = false
+
+-- The verifier's /v1/health, for the proxy's /health: an answer is kept
+-- HEALTH_CACHE_SECONDS, a failure HEALTH_FAILURE_SECONDS.
+local HEALTH_CACHE_SECONDS = 30
+local HEALTH_FAILURE_SECONDS = 5
+local HEALTH_TIMEOUT_SECONDS = 2
+local health_doc, health_doc_at, health_err = nil, -math.huge, nil
 
 --- ISO-8601 UTC ("YYYY-MM-DDTHH:MM:SS[.fff]Z") to Unix seconds; nil if malformed.
 local function iso_to_epoch(value)
@@ -107,6 +120,11 @@ function _M.mode(confidential)
     return "verify"
 end
 
+--- Whether a verifier socket is configured.
+function _M.configured()
+    return SOCKET ~= nil
+end
+
 --- True when every E2EE request is refused whatever the model (no verifier and
 -- no escape): the proxy then answers before any API call.
 function _M.refuses_everything()
@@ -142,6 +160,22 @@ local function request(path, query, headers, timeout_seconds)
         return nil, "the verifier's answer is not " .. API_VERSION
     end
     return doc, nil, res.status
+end
+
+--- The verifier's own /v1/health answer (cached), or nil and an error.
+function _M.health()
+    if not SOCKET then
+        return nil, "no verifier is configured"
+    end
+    local age = ngx.now() - health_doc_at
+    if (health_doc and age < HEALTH_CACHE_SECONDS)
+            or (not health_doc and age < HEALTH_FAILURE_SECONDS) then
+        return health_doc, health_err
+    end
+    local doc, err = request("/v1/health", nil, { ["Host"] = "localhost" },
+                             HEALTH_TIMEOUT_SECONDS)
+    health_doc, health_doc_at, health_err = doc, ngx.now(), err
+    return doc, err
 end
 
 --- How long to wait for the verifier: its own timeout plus 2 s (from /v1/health).
@@ -239,6 +273,23 @@ function _M.verify(chute_id, inst, api_key)
             and valid_until ~= nil and ngx.now() < valid_until
         if not verified and code == "ok" then
             code = "unavailable"
+        end
+        local pinned = pins.image_digests(chute_id)
+        if verified and pinned then
+            local workload = type(doc.workload) == "table" and doc.workload or nil
+            local digest = workload and workload.image_digest
+            if doc.layout ~= "bound" or type(digest) ~= "string" then
+                verified, code = false, "image_unreported"
+                if not unreported_logged then
+                    unreported_logged = true
+                    ngx.log(ngx.WARN, "the attestation verifier did not report a bound image ",
+                            "for an instance of a chute with pinned image digests (E2EE_PINS): ",
+                            "such instances are not used. Image pins need a bound quote (VM ",
+                            "image 1.6.0 or later) and a verifier that reports the attested image")
+                end
+            elseif not pinned[digest] then
+                verified, code = false, "image_not_pinned"
+            end
         end
     else
         ngx.log(ngx.WARN, "attestation verifier: ", err)

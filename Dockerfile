@@ -15,6 +15,10 @@
 # The image carries no certificate or private key. By default the proxy
 # listens with plain HTTP on port 8000; publish it on the host's loopback
 # only (docker run -p 127.0.0.1:8000:8000 ...). See README "Listener and TLS".
+# It writes only under /run, /tmp and /data, so it runs with a read-only root
+# filesystem (docker run --read-only --tmpfs /run --tmpfs /tmp ...); the
+# OpenResty workers run as nobody and the verifier as e2ee-verifier (README
+# "Processes").
 # =============================================================================
 
 # OpenResty 1.31.9.1 on Ubuntu 24.04, with OpenSSL 3.5 (multi-arch index digest).
@@ -38,6 +42,15 @@ COPY lua/ lua/
 COPY tests/crypto/v1_lua.lua tests/crypto/vectors.json tests/crypto/
 RUN E2EE_NATIVE_LIB=/build/native/libe2ee.so \
     resty -I lua tests/crypto/v1_lua.lua vectors tests/crypto/vectors.json
+# The verifier's own user and the group that shares its socket with the
+# OpenResty workers (fixed ids, written as text: reproducible), and the link
+# that puts the generated configuration under /run (read-only root filesystem).
+RUN mkdir -p /build/image/etc /build/image/conf \
+    && { cat /etc/passwd; \
+         echo "e2ee-verifier:x:10001:10001:e2ee-proxy attestation verifier:/nonexistent:/usr/sbin/nologin"; \
+       } > /build/image/etc/passwd \
+    && { cat /etc/group; echo "e2ee-socket:x:10001:"; } > /build/image/etc/group \
+    && ln -s /run/e2ee-proxy/generated /build/image/conf/generated
 
 # ---------------------------------------------------------------------------
 # The attestation verifier: chutes-attest (verifier/requirements.txt, every
@@ -83,6 +96,8 @@ COPY --chmod=0644 native/third_party/mlkem-native/LICENSE /usr/share/doc/e2ee-pr
 COPY --chmod=0644 LICENSE /usr/share/doc/e2ee-proxy/LICENSE
 COPY --chmod=u=rwX,go=rX lua/ /usr/local/openresty/lua/
 COPY --chmod=0644 conf/nginx.conf /usr/local/openresty/nginx/conf/nginx.conf
+COPY --from=build /build/image/conf/ /usr/local/openresty/nginx/conf/
+COPY --from=build --chmod=0644 /build/image/etc/passwd /build/image/etc/group /etc/
 COPY --chmod=0755 entrypoint.sh /entrypoint.sh
 
 # 8000: plain HTTP (default). 8443: TLS_CERT or TLS_LOCAL_CA.
