@@ -7,7 +7,9 @@
 
 local cjson = require("cjson.safe").new()
 cjson.decode_array_with_array_mt(true)
+cjson.encode_number_precision(16)
 local e2ee = require("e2ee_handler")
+local text = require("e2ee_text")
 local claude_fmt = require("claude_format")
 
 local _M = {}
@@ -70,9 +72,19 @@ function _M.handle()
 
     local is_streaming = (claude_body.stream == true)
 
-    -- Translate Claude request to OpenAI format
-    local oai_request = claude_fmt.request_to_openai(claude_body)
+    -- Translate Claude request to OpenAI format (a field that cannot be mapped is a 400)
+    local translated, oai_request, translate_err = pcall(claude_fmt.request_to_openai, claude_body)
+    if not translated then
+        ngx.log(ngx.NOTICE, "request translation failed: ", text.log(oai_request, 300))
+        return send_error(400, "the request has a field of an unexpected type")
+    end
+    if not oai_request then
+        return send_error(400, translate_err)
+    end
     local oai_body = cjson.encode(oai_request)
+    if not oai_body then
+        return send_error(400, "the request could not be encoded (a value that is not valid JSON)")
+    end
 
     if not is_streaming then
         -- Non-streaming
@@ -86,13 +98,17 @@ function _M.handle()
         end
 
         -- Translate response back to Claude format
-        local claude_resp = claude_fmt.response_from_openai(decrypted, model)
-        if not claude_resp then
-            return send_error(502, "failed to translate response")
+        local ok, answer, answer_err = pcall(claude_fmt.response_from_openai, decrypted, model)
+        if not ok then
+            ngx.log(ngx.NOTICE, "answer translation failed: ", text.log(answer, 300))
+            return send_error(502, "the instance's answer could not be translated")
+        end
+        if not answer then
+            return send_error(502, answer_err)
         end
 
         ngx.header.content_type = "application/json"
-        ngx.print(claude_fmt.encode(claude_resp))
+        ngx.print(answer)
     else
         -- Streaming
         ngx.header.content_type = "text/event-stream"
@@ -108,29 +124,47 @@ function _M.handle()
                 include_usage = true,
                 continuous_usage = true,
                 on_event = function(data)
-                    local events = claude_fmt.stream_chunk_from_openai(stream_state,
-                                                                       "data: " .. data)
+                    local ok, events = pcall(claude_fmt.stream_chunk_from_openai, stream_state,
+                                             "data: " .. data)
+                    if not ok then
+                        ngx.log(ngx.NOTICE, "stream translation failed: ", text.log(events, 300))
+                        stream_state.error = stream_state.error or {
+                            type = "api_error", message = "the instance's answer could not be translated" }
+                        events = {}
+                    end
                     for _, evt in ipairs(events) do
                         if not ngx.print(evt) then
                             return false  -- the client has gone away
                         end
                     end
+                    if stream_state.error then
+                        -- The message cannot be completed: end it now and stop reading.
+                        ngx.print(claude_fmt.stream_error(stream_state.error.type,
+                                                          stream_state.error.message))
+                        ngx.flush(true)
+                        return false
+                    end
                     return ngx.flush(true) ~= nil
                 end,
                 on_end = function(problem)
                     if problem then
-                        -- An error event, and no closing events: the message is not complete.
-                        ngx.print("event: error\ndata: ", cjson.encode({
-                            type = "error",
-                            error = { type = problem.type, message = problem.message },
-                        }), "\n\n")
+                        -- An error event, and no closing events: the message is not
+                        -- complete. An error the instance reported says more.
+                        local reported = stream_state.error or problem
+                        ngx.print(claude_fmt.stream_error(reported.type, reported.message))
                         ngx.flush(true)
                         return
                     end
-                    for _, evt in ipairs(claude_fmt.stream_end(stream_state)) do
-                        ngx.print(evt)
-                        ngx.flush(true)
+                    local ok, events = pcall(claude_fmt.stream_end, stream_state)
+                    if not ok then
+                        ngx.log(ngx.NOTICE, "stream translation failed: ", text.log(events, 300))
+                        events = { claude_fmt.stream_error("api_error",
+                                                           "the instance's answer could not be translated") }
                     end
+                    for _, evt in ipairs(events) do
+                        ngx.print(evt)
+                    end
+                    ngx.flush(true)
                 end,
             })
 

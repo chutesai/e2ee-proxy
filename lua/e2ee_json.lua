@@ -154,4 +154,123 @@ function _M.rewrite(s, changes)
     return "{" .. table.concat(parts, ",") .. "}"
 end
 
+-- ------------------------------------------------------------------ validation
+
+local MAX_DEPTH = 512
+
+local function is_digit(b)
+    return b ~= nil and b >= 48 and b <= 57
+end
+
+-- s:byte(i) is the opening quote; the position after the closing one, or nil
+-- (a raw control character, a bad escape or no end).
+local function strict_string(s, i)
+    i = i + 1
+    while true do
+        local j = s:find('[%z\1-\31"\\]', i)
+        if not j then
+            return nil
+        end
+        local b = s:byte(j)
+        if b == 34 then
+            return j + 1
+        end
+        if b ~= 92 then
+            return nil  -- a control character
+        end
+        local e = s:byte(j + 1)
+        if e == 117 then  -- \uXXXX
+            if not s:sub(j + 2, j + 5):match("^%x%x%x%x$") then
+                return nil
+            end
+            i = j + 6
+        elseif e == 34 or e == 92 or e == 47 or e == 98 or e == 102 or e == 110
+                or e == 114 or e == 116 then
+            i = j + 2
+        else
+            return nil
+        end
+    end
+end
+
+local function strict_number(s, i)
+    if s:byte(i) == 45 then i = i + 1 end           -- -
+    local b = s:byte(i)
+    if b == 48 then                                  -- 0
+        i = i + 1
+    elseif is_digit(b) then
+        repeat i = i + 1 until not is_digit(s:byte(i))
+    else
+        return nil
+    end
+    if s:byte(i) == 46 then                          -- .
+        i = i + 1
+        if not is_digit(s:byte(i)) then return nil end
+        repeat i = i + 1 until not is_digit(s:byte(i))
+    end
+    b = s:byte(i)
+    if b == 101 or b == 69 then                      -- e E
+        i = i + 1
+        b = s:byte(i)
+        if b == 43 or b == 45 then i = i + 1 end
+        if not is_digit(s:byte(i)) then return nil end
+        repeat i = i + 1 until not is_digit(s:byte(i))
+    end
+    return i
+end
+
+local function strict_value(s, i, depth)
+    i = skip_ws(s, i)
+    local b = s:byte(i)
+    if b == 34 then
+        return strict_string(s, i)
+    end
+    if b == 123 or b == 91 then
+        if depth >= MAX_DEPTH then
+            return nil
+        end
+        local close = b == 123 and 125 or 93
+        i = skip_ws(s, i + 1)
+        if s:byte(i) == close then
+            return i + 1
+        end
+        while true do
+            if b == 123 then
+                if s:byte(i) ~= 34 then return nil end
+                i = strict_string(s, i)
+                if not i then return nil end
+                i = skip_ws(s, i)
+                if s:byte(i) ~= 58 then return nil end
+                i = i + 1
+            end
+            i = strict_value(s, i, depth + 1)
+            if not i then return nil end
+            i = skip_ws(s, i)
+            local c = s:byte(i)
+            if c == close then
+                return i + 1
+            end
+            if c ~= 44 then return nil end
+            i = skip_ws(s, i + 1)
+        end
+    end
+    for _, word in ipairs({ "true", "false", "null" }) do
+        if s:sub(i, i + #word - 1) == word then
+            return i + #word
+        end
+    end
+    return strict_number(s, i)
+end
+
+--- Whether s is exactly one JSON value as RFC 8259 defines it (no raw control
+-- characters in strings, no NaN, Infinity, hexadecimal or "1." numbers),
+-- nested at most 512 deep. UTF-8 is not checked here.
+function _M.valid(s)
+    if type(s) ~= "string" then
+        return false
+    end
+    local i = strict_value(s, 1, 0)
+    return i ~= nil and skip_ws(s, i) == #s + 1
+end
+
 return _M

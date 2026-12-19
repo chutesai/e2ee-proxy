@@ -48,6 +48,13 @@ re-read on every request:
     {"merge_chunks": true}     seal two events in each chunk
     {"chunk_delay": S}         wait S seconds before each sealed chunk
 
+    {"answer_text": T}         answer T instead of the echo
+    {"tool_calls": [{"name": N, "arguments": A}]}   answer with these tool calls (ids call_0,
+                               call_1, ...; streamed one after the other, the arguments in two
+                               pieces each) and finish_reason tool_calls
+    {"finish_reason": F}       the answer's finish_reason
+    {"stream_error": E}        a stream sends the error object E instead of its finish
+
 Each request is appended to --log as one JSON line (path, headers without the
 Authorization value, and the opened request body).
 
@@ -265,17 +272,25 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(junk)
             return
 
-        text = "echo: " + last_user_text(body)
+        text = behaviour.get("answer_text", "echo: " + last_user_text(body))
         model = body.get("model", MODEL)
         usage = {"prompt_tokens": 7, "completion_tokens": len(text.split()),
                  "total_tokens": 7 + len(text.split())}
         choices = body.get("n") if isinstance(body.get("n"), int) and body["n"] > 1 else 1
+        calls = behaviour.get("tool_calls")
+        finish = behaviour.get("finish_reason", "tool_calls" if calls else "stop")
         if not body.get("stream"):
+            message = {"role": "assistant", "content": None if calls else text}
+            if calls:
+                message["tool_calls"] = [
+                    {"id": f"call_{i}", "type": "function",
+                     "function": {"name": call["name"], "arguments": call["arguments"]}}
+                    for i, call in enumerate(calls)]
             answer = {
                 "id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion",
                 "created": int(time.time()), "model": model,
-                "choices": [{"index": index, "message": {"role": "assistant", "content": text},
-                             "finish_reason": "stop"} for index in range(choices)],
+                "choices": [{"index": index, "message": message, "finish_reason": finish}
+                            for index in range(choices)],
                 "usage": usage,
             }
             sealed = seal_v1(response_pk, gzip.compress(json.dumps(answer).encode()), b"e2e-resp-v1")
@@ -328,14 +343,27 @@ class Handler(BaseHTTPRequestHandler):
                 value["usage"] = usage
             return f"data: {json.dumps(value)}\n\n".encode()
 
+        calls = behaviour.get("tool_calls")
+        finish = behaviour.get("finish_reason", "tool_calls" if calls else "stop")
         plaintexts = []
-        words = text.split(" ")
+        words = [] if calls else text.split(" ")
         for index in range(choices):
             plaintexts.append(event({"role": "assistant", "content": ""}, index=index))
             for i, word in enumerate(words):
                 plaintexts.append(event({"content": word if i == 0 else " " + word}, index=index))
-            if not behaviour.get("no_finish"):
-                plaintexts.append(event({}, finish="stop", index=index))
+            for i, call in enumerate(calls or []):
+                plaintexts.append(event({"tool_calls": [{
+                    "index": i, "id": f"call_{i}", "type": "function",
+                    "function": {"name": call["name"], "arguments": ""}}]}, index=index))
+                half = len(call["arguments"]) // 2
+                for piece in (call["arguments"][:half], call["arguments"][half:]):
+                    plaintexts.append(event({"tool_calls": [{
+                        "index": i, "function": {"arguments": piece}}]}, index=index))
+            if "stream_error" in behaviour:
+                plaintexts.append(f"data: {json.dumps({'error': behaviour['stream_error']})}\n\n"
+                                  .encode())
+            elif not behaviour.get("no_finish"):
+                plaintexts.append(event({}, finish=finish, index=index))
         plaintexts.append(event({}, choices=False))  # the include_usage chunk
         if not behaviour.get("no_done"):
             plaintexts.append(b"data: [DONE]\n\n")
