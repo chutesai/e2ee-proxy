@@ -19,4 +19,6 @@ certs/
 *.key
 *.crt
 *.der
-libe2ee_proxy*.so
+native/libe2ee.so
+native/test_vectors
+native/test_vectors_asan

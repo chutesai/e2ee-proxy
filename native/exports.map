@@ -1,12 +1,14 @@
 {
   global:
+    e2ee_abi_version;
     e2ee_init;
     e2ee_mlkem_keygen;
     e2ee_mlkem_encapsulate;
     e2ee_mlkem_decapsulate;
     e2ee_hkdf_sha256;
-    e2ee_chacha20_seal;
-    e2ee_chacha20_open;
+    e2ee_chacha20poly1305_seal;
+    e2ee_chacha20poly1305_open;
+    e2ee_sha256;
     e2ee_gzip_compress;
     e2ee_gzip_decompress;
     e2ee_random_bytes;

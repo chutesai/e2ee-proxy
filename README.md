@@ -22,7 +22,7 @@ Client (OpenAI SDK / Anthropic SDK / Claude Code / Codex / ...)
 
 The proxy runs locally (or in your infrastructure) and speaks the standard OpenAI API, the Claude Messages API, and the OpenAI Responses API. Clients point at `http://127.0.0.1:8000` instead of `api.chutes.ai`. The proxy handles format translation, key exchange, encryption, nonce management, and streaming decryption transparently.
 
-> **The embedded certificate mode is withdrawn.** Earlier images served a certificate for `e2ee-local-proxy.chutes.dev` whose private key was shipped inside the public image, and a private key distributed that way is not secret. Do not use that name or `https://e2ee-local-proxy.chutes.dev:8443` any more; point clients at `http://127.0.0.1:8000` (or at your own HTTPS listener, below). Images published before this change (`parachutes/e2ee-proxy:latest` and `:0.0.1`) still contain that mode; do not run them.
+> **The embedded certificate mode is withdrawn.** Earlier images served a certificate for `e2ee-local-proxy.chutes.dev` whose private key was shipped inside the public image, and a private key distributed that way is not secret. Do not use that name or `https://e2ee-local-proxy.chutes.dev:8443` any more; point clients at `http://127.0.0.1:8000` (or at your own HTTPS listener, below). Images published before this change (`parachutes/e2ee-proxy:latest` and `:0.0.1`) still contain that mode; do not run them. Build the image from this repository until a new one is published.
 
 ## Quick Start
 
@@ -165,18 +165,27 @@ docker cp <container>:/data/tls/ca.pem ./e2ee-proxy-ca.pem
 ## Building
 
 ```bash
-./build.sh --crypto /path/to/crypto --tag e2ee-proxy
+docker build -t e2ee-proxy .
 ```
 
-`--crypto` names the directory with the ML-KEM-768, HKDF and ChaCha20-Poly1305 sources the native library is built from (`secure_crypto.{c,h}` and `mlkem/`); the image carries no certificate or key.
+The image is built from this repository alone, on the official OpenResty image (pinned by digest, with OpenSSL 3.5):
+
+- `native/libe2ee.c` is the cryptographic core: ML-KEM-768 from the vendored [mlkem-native](https://github.com/pq-code-package/mlkem-native) (`native/third_party/mlkem-native`, see `VENDORED` there), and HKDF-SHA256, ChaCha20-Poly1305 and SHA-256 from OpenSSL. Its known-answer tests run during the build.
+- [lua-resty-http](https://github.com/ledgetech/lua-resty-http) is downloaded at a fixed version and checked against its SHA-256.
+
+The image carries no certificate or key. Without Docker: `make -C native` builds `native/libe2ee.so`; point the proxy at it with `E2EE_NATIVE_LIB`.
 
 ## Tests
 
 ```bash
+make -C native test                    # C known-answer tests (make -C native asan: the same under ASan/UBSan)
+pip install -r tests/requirements.txt
+python -m pytest tests/crypto          # libe2ee and lua/e2ee_crypto.lua against pqcrypto and pyca/cryptography
 OPENRESTY_BIN=/usr/local/openresty/bin/openresty python3.13 -m pytest tests/listener
 ```
 
-The listener tests start `entrypoint.sh` with a local OpenResty and check the listener modes, the Host allowlist, CORS, that the TLS key is read only at start, and that the local CA's certificate passes Python 3.13's strict verification.
+- **Crypto.** The C tests check ML-KEM-768 against derandomized known answers from an independent FIPS 203 implementation, ChaCha20-Poly1305 and HKDF against the RFC 8439 and RFC 5869 vectors, and the failure paths (changed tag or additional data, key checks, gzip bounds). The Python tests run ML-KEM and the AEAD both ways against `pqcrypto` and `cryptography`, and the v1 envelope both ways between the Lua module and a reference of the instance side. `tests/crypto/make_vectors.py` regenerates the fixed vectors.
+- **Listener.** The listener tests start `entrypoint.sh` with a local OpenResty and check the listener modes, the Host allowlist, CORS, that the TLS key is read only at start, and that the local CA's certificate passes Python 3.13's strict verification.
 
 ## Confidential Compute Requirement
 
@@ -227,11 +236,11 @@ For each request, the proxy:
 8. **Sends** the encrypted blob to `api.chutes.ai/e2e/invoke`
 9. **Decrypts** the response (or streaming SSE chunks) and returns plaintext to the client
 
-| Primitive | Purpose |
-|-----------|---------|
-| ML-KEM-768 | Post-quantum key encapsulation (NIST standardized) |
-| HKDF-SHA256 | Key derivation from shared secret |
-| ChaCha20-Poly1305 | Authenticated encryption (AEAD) |
-| Gzip | Payload compression before encryption |
+| Primitive | Purpose | Implementation |
+|-----------|---------|----------------|
+| ML-KEM-768 | Post-quantum key encapsulation (FIPS 203) | mlkem-native (vendored) |
+| HKDF-SHA256 | Key derivation from shared secret | OpenSSL |
+| ChaCha20-Poly1305 | Authenticated encryption (AEAD) | OpenSSL |
+| Gzip | Payload compression before encryption | zlib |
 
-Every request uses a fresh ephemeral keypair — forward secrecy is guaranteed.
+Every request makes a fresh ML-KEM key pair for its answer, so an answer is sealed to a key that exists only for that request. The request itself is encapsulated to the instance's long-term E2E key.

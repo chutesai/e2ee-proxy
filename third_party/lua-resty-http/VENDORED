@@ -1,0 +1,11 @@
+lua-resty-http, vendored for e2ee-proxy
+
+Upstream:  https://github.com/ledgetech/lua-resty-http
+Version:   v0.17.2
+Archive:   https://github.com/ledgetech/lua-resty-http/archive/refs/tags/v0.17.2.tar.gz
+           sha256 3da18ca8582243eff28302591e36651dc7fab046e77336aa4a6fa718bccce4a2
+License:   BSD-2-Clause (LICENSE, copied from upstream)
+
+Copied unchanged: lib/resty/http.lua, lib/resty/http_connect.lua,
+lib/resty/http_headers.lua. The image installs them in
+/usr/local/openresty/site/lualib/resty/.
