@@ -12,10 +12,20 @@ local crypto = require("e2ee_crypto")
 local discovery = require("e2ee_discovery")
 local config = require("e2ee_config")
 local verifier = require("e2ee_verifier")
+local stream = require("e2ee_stream")
+local json = require("e2ee_json")
 local cjson = require("cjson.safe")
 local http = require("resty.http")
 
 local _M = {}
+
+-- "stream" (default): streams are relayed as they come, with the v1 checks in
+-- lua/e2ee_stream.lua. "buffered": the instance is asked for a complete answer
+-- (one sealed blob) and the stream is made from it here.
+local STREAM_MODE = os.getenv("E2EE_STREAM_MODE") or "stream"
+if STREAM_MODE ~= "stream" and STREAM_MODE ~= "buffered" then
+    error("E2EE_STREAM_MODE must be stream or buffered", 0)
+end
 
 --- Extract API key from Authorization header or x-api-key
 function _M.get_api_key()
@@ -59,62 +69,78 @@ function _M.send_error(status, message, error_type)
     return ngx.exit(status)
 end
 
---- Process a single SSE line
-local function process_sse_line(line, stream_key, response_sk)
-    line = line:gsub("\r$", "")
+local MAX_ERROR_MESSAGE = 4096
 
-    if not line:match("^data: ") then
-        return nil, nil, nil  -- skip non-data lines
+--- A non-200 answer from the relay. Only an error status (4xx, 5xx) is passed
+-- on; any other status is a 502, so the relay's text never reaches the client
+-- as a success. An instance's error detail may be sealed to the request's
+-- response key (base64 in {"detail": ...}): it is opened when it authenticates
+-- under that key and is an error document; anything else stays the relay's text.
+local function upstream_error(status, body, content_type, response_sk)
+    if status < 400 then
+        return {status = 502, type = "upstream_error",
+                message = "unexpected upstream status " .. status}
     end
-
-    local raw = line:sub(7):match("^%s*(.-)%s*$")
-
-    if raw == "[DONE]" then
-        return "done", nil, nil
-    end
-
-    if not raw or raw == "" then
-        return nil, nil, nil
-    end
-
-    local event = cjson.decode(raw)
-    if not event then
-        return nil, nil, nil
-    end
-
-    if event.e2e_init then
-        local key, err = crypto.decrypt_stream_init(response_sk, event.e2e_init)
-        if not key then
-            return "error", nil, "stream init failed: " .. (err or "unknown")
+    local doc = cjson.decode(body or "")
+    local detail = type(doc) == "table" and doc.detail
+    if type(detail) == "string" and response_sk then
+        local inner = cjson.decode(detail)
+        if type(inner) == "table" and type(inner.detail) == "string" then
+            detail = inner.detail
         end
-        return "init", key, nil
-
-    elseif event.e2e then
-        if not stream_key then
-            return "error", nil, "received e2e chunk before e2e_init"
+        local blob = ngx.decode_base64(detail)
+        if blob and #blob >= crypto.MLKEM_CT_SIZE + 28 then
+            local opened = crypto.decrypt_response(blob, response_sk)
+            local sealed = opened and cjson.decode(opened)
+            local message = type(sealed) == "table"
+                and (sealed.detail or (type(sealed.error) == "table" and sealed.error.message))
+            if message then
+                if type(message) ~= "string" then
+                    message = cjson.encode(message) or "?"
+                end
+                return {status = status, type = "upstream_error",
+                        message = ("upstream status " .. status .. "; sealed detail: "
+                                   .. message):sub(1, MAX_ERROR_MESSAGE)}
+            end
         end
-        local decrypted, err = crypto.decrypt_stream_chunk(event.e2e, stream_key)
-        if not decrypted then
-            return "error", nil, "chunk decryption failed: " .. (err or "unknown")
-        end
-        return "chunk", decrypted, nil
-
-    elseif event.usage then
-        return "passthrough", line, nil
-
-    elseif event.e2e_error then
-        local error_data = cjson.encode({error = event.e2e_error})
-        return "chunk", "data: " .. error_data, nil
     end
-
-    return nil, nil, nil
+    return {status = status, message = body or "", raw = true, content_type = content_type}
 end
 
 --- E2EE round-trip: encrypt request, send, decrypt response
 -- For non-streaming: returns (decrypted_json_string, nil) or (nil, {status=N, message=S})
--- For streaming: calls on_chunk(line) for each decrypted SSE data line, on_chunk(nil) at end
-function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, on_chunk)
+-- For streaming, stream_opts = {include_usage, continuous_usage, on_event(data),
+-- on_end(err)}: on_event gets each event's data text, on_end(nil) a complete
+-- stream or on_end({type, message}) a failed one (lua/e2ee_stream.lua). Errors
+-- before the stream starts are returned as for non-streaming.
+function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, stream_opts)
     local err
+
+    if is_streaming and STREAM_MODE == "buffered" then
+        -- Ask for the complete answer and make the stream from it. Only the
+        -- "stream" and "stream_options" members change; the rest of the body
+        -- keeps its bytes.
+        local request = json.rewrite(body_json, {stream = "false", stream_options = false})
+        if not request then
+            return nil, {status = 400, message = "invalid JSON body"}
+        end
+        local answer, round_err = _M.e2ee_round_trip(api_key, model, request, false, e2e_path)
+        if not answer then
+            return nil, round_err
+        end
+        local events
+        events, err = stream.synthesize(answer)
+        if not events then
+            return nil, {status = 502, type = "upstream_error",
+                         message = "the instance's answer is not a completion"}
+        end
+        local reader = stream.new(nil, stream_opts)
+        for _, data in ipairs(events) do
+            reader:event_line("data: " .. data)
+        end
+        reader:event_line("data: [DONE]")
+        return true, nil
+    end
 
     if verifier.refuses_everything() then
         -- Nothing could be verified: refuse before any API call.
@@ -266,8 +292,7 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, o
             discovery.release_instance(chute_id, instance.instance_id)
         end
         httpc:set_keepalive()
-        return nil, {status = status, message = err_body, raw = true,
-                     content_type = res.headers["Content-Type"]}
+        return nil, upstream_error(status, err_body, res.headers["Content-Type"], response_sk)
     end
 
     if not is_streaming then
@@ -283,91 +308,82 @@ function _M.e2ee_round_trip(api_key, model, body_json, is_streaming, e2e_path, o
         if not decrypted then
             httpc:set_keepalive()
             discovery.release_instance(chute_id, instance.instance_id)
-            return nil, {status = 502, message = "failed to decrypt response: " .. (err or "unknown")}
+            return nil, {status = 502, type = "e2e_decrypt_failed",
+                         message = "failed to decrypt response: " .. (err or "unknown")}
         end
 
         httpc:set_keepalive()
         return decrypted, nil
     else
-        -- Streaming: parse SSE, decrypt chunks, call on_chunk for each
-        local reader = res.body_reader
-        if not reader then
-            httpc:set_keepalive()
+        -- Streaming: read the relay's SSE lines (lua/e2ee_stream.lua).
+        local body_reader = res.body_reader
+        if not body_reader then
+            httpc:close()
             return nil, {status = 502, message = "no body reader"}
         end
 
-        local buffer = ""
-        local stream_key = nil
-        local done_sent = false
-
-        while true do
+        local on_end = stream_opts.on_end
+        local failed = false
+        local reader = stream.new(response_sk, {
+            include_usage = stream_opts.include_usage,
+            continuous_usage = stream_opts.continuous_usage,
+            on_event = stream_opts.on_event,
+            on_end = function(problem)
+                failed = problem ~= nil
+                on_end(problem)
+            end,
+        })
+        -- The pending (incomplete) line is kept in pieces and joined once its
+        -- end arrives, so a long line costs linear time.
+        local pending, pending_size = {}, 0
+        local read_error
+        while not reader.ended do
             local chunk
-            chunk, err = reader(8192)
-            if err then
-                ngx.log(ngx.ERR, "stream read error: ", err)
+            chunk, read_error = body_reader(65536)
+            if read_error then
+                ngx.log(ngx.WARN, "stream read error: ", read_error)
                 break
             end
             if not chunk then break end
-
-            buffer = buffer .. chunk
-
-            while true do
-                local pos = buffer:find("\n")
+            local start_at = 1
+            while not reader.ended do
+                local pos = chunk:find("\n", start_at, true)
                 if not pos then break end
-
-                local line = buffer:sub(1, pos - 1)
-                buffer = buffer:sub(pos + 1)
-
-                if line ~= "" then
-                    local event_type, data, event_err = process_sse_line(
-                        line, stream_key, response_sk
-                    )
-
-                    if event_type == "init" then
-                        stream_key = data
-
-                    elseif event_type == "chunk" then
-                        on_chunk(data)
-
-                    elseif event_type == "passthrough" then
-                        on_chunk(data)
-
-                    elseif event_type == "done" then
-                        on_chunk(nil)
-                        done_sent = true
-
-                    elseif event_type == "error" then
-                        ngx.log(ngx.ERR, "stream error: ", event_err)
-                        discovery.release_instance(chute_id, instance.instance_id)
-                        on_chunk("data: " .. cjson.encode({
-                            error = {message = event_err}
-                        }))
-                        on_chunk(nil)
-                        done_sent = true
-                    end
+                pending[#pending + 1] = chunk:sub(start_at, pos - 1)
+                reader:relay_line(table.concat(pending))
+                pending, pending_size = {}, 0
+                start_at = pos + 1
+            end
+            if start_at <= #chunk then
+                pending[#pending + 1] = chunk:sub(start_at)
+                pending_size = pending_size + #chunk - start_at + 1
+                if pending_size > stream.MAX_LINE then
+                    reader:fail("e2e_stream_error", "a relay line is too long")
                 end
             end
         end
-
-        -- Process remaining buffer
-        if buffer ~= "" and not done_sent then
-            local event_type, data, _ = process_sse_line(
-                buffer, stream_key, response_sk
-            )
-            if event_type == "chunk" or event_type == "passthrough" then
-                on_chunk(data)
-            elseif event_type == "done" then
-                on_chunk(nil)
-                done_sent = true
-            end
+        if not reader.ended and pending_size > 0 then
+            reader:relay_line(table.concat(pending))
         end
+        reader:close(read_error)
 
-        -- Always signal end of stream
-        if not done_sent then
-            on_chunk(nil)
+        if reader.ignored > 0 then
+            ngx.log(ngx.NOTICE, "ignored ", reader.ignored, " plaintext relay lines in the ",
+                    "stream from instance ", instance.instance_id)
         end
-
-        httpc:set_keepalive()
+        if reader.dropped > 0 then
+            ngx.log(ngx.NOTICE, "dropped ", reader.dropped, " decrypted lines that are not ",
+                    "events, from instance ", instance.instance_id)
+        end
+        if reader.aborted then
+            ngx.log(ngx.INFO, "the client went away; the stream from instance ",
+                    instance.instance_id, " was closed")
+        end
+        if failed and reader.failed == "e2e_stream_error" then
+            discovery.release_instance(chute_id, instance.instance_id)
+        end
+        -- The rest of the relay's answer is not read: the connection is not reused.
+        httpc:close()
         return true, nil
     end
 end
@@ -453,19 +469,25 @@ function _M.handle()
         ngx.header.cache_control = "no-cache"
         ngx.header["X-Accel-Buffering"] = "no"
 
-        local _, round_err = _M.e2ee_round_trip(api_key, model, body, true, original_path,
-            function(line)
-                if line == nil then
-                    ngx.print("data: [DONE]\n\n")
-                    ngx.flush(true)
+        local include_usage, continuous_usage, choices = stream.usage_options(payload)
+        local _, round_err = _M.e2ee_round_trip(api_key, model, body, true, original_path, {
+            include_usage = include_usage,
+            continuous_usage = continuous_usage,
+            choices = choices,
+            on_event = function(data)
+                -- false when the client has gone away: the stream is then closed.
+                return ngx.print("data: ", data, "\n\n") ~= nil and ngx.flush(true) ~= nil
+            end,
+            on_end = function(problem)
+                if problem then
+                    -- No [DONE]: the client must not take a cut stream as complete.
+                    ngx.print("data: ", cjson.encode({error = problem}), "\n\n")
                 else
-                    local trimmed = line:gsub("%s+$", "")
-                    if trimmed ~= "" then
-                        ngx.print(trimmed .. "\n\n")
-                        ngx.flush(true)
-                    end
+                    ngx.print("data: [DONE]\n\n")
                 end
-            end)
+                ngx.flush(true)
+            end,
+        })
 
         if round_err then
             if round_err.raw then

@@ -795,4 +795,10 @@ end
 
 _M.encode = encode_with_empty_arrays
 
+--- An error event in the stream's numbering (the stream ends without
+-- response.completed).
+function _M.stream_error(state, code, message)
+    return stream_event(state, "error", { code = code, message = message, param = cjson.null })
+end
+
 return _M
