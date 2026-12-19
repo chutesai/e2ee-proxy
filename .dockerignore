@@ -1,0 +1,15 @@
+.git
+.github
+**/__pycache__
+**/*.pyc
+.venv
+venv
+.env
+certs
+**/*.pem
+**/*.key
+tests/*
+!tests/crypto
+native/libe2ee.so
+native/test_vectors
+native/test_vectors_asan

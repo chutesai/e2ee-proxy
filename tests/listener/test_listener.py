@@ -26,6 +26,8 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 OPENRESTY_BIN = os.environ.get("OPENRESTY_BIN") or shutil.which("openresty")
 
+if not OPENRESTY_BIN and os.environ.get("CI"):
+    raise RuntimeError("OpenResty is not installed (OPENRESTY_BIN)")
 pytestmark = pytest.mark.skipif(not OPENRESTY_BIN, reason="OpenResty is not installed")
 
 

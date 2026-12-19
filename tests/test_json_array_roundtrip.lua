@@ -1,3 +1,4 @@
+-- resty tests/test_json_array_roundtrip.lua, with E2EE_NATIVE_LIB naming libe2ee.so.
 package.path = "./lua/?.lua;/workspace/lua/?.lua;" .. package.path
 
 local function serializer_for(func)
@@ -39,11 +40,18 @@ local chat_json = [[
 }
 ]]
 
+-- The E2EE request carries the client's body bytes unchanged (plus e2e_response_pk):
+-- open a real request blob the way the instance does and check the arrays survived.
 local crypto = require("e2ee_crypto")
-local crypto_json = serializer_for(crypto.build_e2ee_request)
-local chat_payload = crypto_json.decode(chat_json)
-chat_payload.e2e_response_pk = "test-key"
-assert_schema_types(crypto_json.encode(chat_payload), "chat completions")
+assert(crypto.init())
+local instance_pk, instance_sk = crypto.mlkem_keygen()
+local blob = assert(crypto.build_e2ee_request(ngx.encode_base64(instance_pk), chat_json))
+local mlkem_ct = blob:sub(1, crypto.MLKEM_CT_SIZE)
+local request_key = crypto.derive_key(crypto.mlkem_decapsulate(instance_sk, mlkem_ct), mlkem_ct,
+                                      "e2e-req-v1")
+local sealed_body = assert(crypto.gunzip(assert(crypto.open(request_key,
+                                                            blob:sub(crypto.MLKEM_CT_SIZE + 1)))))
+assert_schema_types(sealed_body:gsub("%s", ""), "chat completions")
 
 local claude_handler = require("claude_handler")
 local claude_format = require("claude_format")
