@@ -1,0 +1,20 @@
+mlkem-native, vendored for e2ee-proxy
+
+Upstream:  https://github.com/pq-code-package/mlkem-native
+Version:   v2.1.0
+Commit:    4d69d6b0358e678e3a694ea1bb8404a41770f68e
+License:   Apache-2.0 OR ISC OR MIT (LICENSE, copied from upstream)
+
+Copied unchanged from upstream mlkem/:
+  mlkem_native.c, mlkem_native.h, mlkem_native_config.h
+  src/*.c, src/*.h, src/zetas.inc
+  src/fips202/*.c, src/fips202/*.h
+
+Not copied: src/native/ and src/fips202/native/ (assembly backends). The
+library is built with the portable C backend only; native/libe2ee.c sets
+the configuration (ML-KEM-768, internal symbols) before it includes
+mlkem_native.c.
+
+To check: for f in $(cd native/third_party/mlkem-native && find . -type f \
+  ! -name VENDORED ! -name LICENSE); do diff "upstream/mlkem/$f" \
+  "native/third_party/mlkem-native/$f"; done
