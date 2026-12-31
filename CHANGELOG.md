@@ -24,6 +24,7 @@
 - `E2EE_PINS`: your own model → chute (→ image digests) map; only the pinned models are served and the API's model list is not used. With image digests, an instance is used only when the verifier's answer names one of them as the image its quote binds. `E2EE_PIN_IMAGE_DIGESTS=true`: the verifier checks the attested image against the digests the API lists.
 - `/health` reports the proxy's version and its posture (verify, unverified or refuse; the verifier's version and settings, the measurement source and file sha256, the pin file), and E2E answers carry `X-E2EE-Key: attested` or `unverified`. The image has an `org.opencontainers.image.version` label.
 - A refusal because this machine's clock is behind NVIDIA's attestation service says so. The log names the GPUs each pass covers (`GPUs attested 1 of 8`).
+- The verifier reads NVIDIA's GPU reports in both layouts, also the one that newer NVIDIA drivers write, and accepts an instance with a single H100 or H200 GPU.
 - `.github/workflows/release.yml` publishes `parachutes/e2ee-proxy:<version>` (and `:latest` for the highest version) from a tag `v<version>` on a commit of `main`, after CI passes on the tagged commit and two builds of the image are identical; README "Releasing (maintainers)" lists the setup it needs.
 - `E2EE_RUN_DIR` (default `/run/e2ee-proxy`) for the generated configuration, the pid file and temporary files.
 - A public cryptographic core (`native/libe2ee.c`: vendored mlkem-native for ML-KEM-768, OpenSSL for HKDF, ChaCha20-Poly1305 with additional data and SHA-256), built from this repository; known-answer and interop tests; CI that runs every test suite and builds the image twice to compare it.
@@ -31,7 +32,7 @@
 ### Changed
 
 - Your own certificate (`TLS_CERT`, `TLS_KEY`, optional `TLS_CA` appended to the chain) is served on port 8443, and the key is read once by the master process at start (a key only root can read works).
-- The image is based on OpenResty 1.31.9.1 (Ubuntu 24.04, OpenSSL 3.5), pinned by digest, and bundles the attestation verifier, chutes-attest 0.12.0 (its released wheel, pinned by hash), with its own Python.
+- The image is based on OpenResty 1.31.9.1 (Ubuntu 24.04, OpenSSL 3.5), pinned by digest, and bundles the attestation verifier, chutes-attest 0.13.0 (its released wheel, pinned by hash), with its own Python.
 - A chute UUID given as the model goes through the model list and the confidential-compute check like a name.
 - Streams send usage as the client asked: per-chunk usage only with `stream_options.include_usage` and `continuous_usage_stats`, the final usage chunk only with `include_usage`.
 - `/v1/messages` errors have the Messages API's shape.

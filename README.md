@@ -186,7 +186,7 @@ The image is built from this repository and pinned downloads, on the official Op
 
 - `native/libe2ee.c` is the cryptographic core: ML-KEM-768 from the vendored [mlkem-native](https://github.com/pq-code-package/mlkem-native) (`native/third_party/mlkem-native`, see `VENDORED` there), and HKDF-SHA256, ChaCha20-Poly1305 and SHA-256 from OpenSSL. Its known-answer tests run during the build.
 - [lua-resty-http](https://github.com/ledgetech/lua-resty-http) is vendored in `third_party/`.
-- The attestation verifier, chutes-attest 0.12.0, is installed with its own Python (uv, pinned by digest) from `verifier/requirements.txt`: released wheels only, every one pinned by hash, none built.
+- The attestation verifier, chutes-attest 0.13.0, is installed with its own Python (uv, pinned by digest) from `verifier/requirements.txt`: released wheels only, every one pinned by hash, none built.
 
 The image carries no certificate or key, and its `org.opencontainers.image.version` label and `/health` name its version. Without Docker: `make -C native` builds `native/libe2ee.so`; point the proxy at it with `E2EE_NATIVE_LIB`.
 
